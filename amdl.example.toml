@@ -1,0 +1,6 @@
+wrapper = "http://127.0.0.1:12340"
+download_concurrency = 16
+downloads_dir = "Music"
+ffmpeg = "ffmpeg"
+to_flac = false
+flac_compression_level = 8
