@@ -1,0 +1,542 @@
+use crate::{config::Config, fairplay, fairplay_mp4, flac, wrapper};
+use anyhow::{Context, Result, anyhow, ensure};
+use clap::ValueEnum;
+use m3u8_rs::{ByteRange, parse_master_playlist_res, parse_media_playlist_res};
+use ntex::{client::Client, http::header};
+use scraper::{Html, Selector};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, fs, io::Write, path::PathBuf, time::Duration};
+use url::Url;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    #[default]
+    Alac,
+    Aac,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Download {
+    pub url: String,
+    #[serde(default)]
+    pub codec: Codec,
+}
+
+pub enum Source {
+    Song(String),
+    Album { storefront: String, id: String },
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|c| c.is_ascii_digit())
+}
+
+pub fn source(input: &str) -> Result<Source> {
+    let url = Url::parse(input)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some("music.apple.com")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none(),
+        "expected an Apple Music URL"
+    );
+    let mut parts = url.path().trim_matches('/').split('/');
+    let storefront = parts.next().context("missing storefront")?;
+    ensure!(
+        storefront.len() == 2 && storefront.bytes().all(|c| c.is_ascii_alphabetic()),
+        "invalid storefront"
+    );
+    let kind = parts.next().context("expected a song or album link")?;
+    let id = parts.next_back().context("missing Apple Music ID")?;
+    ensure!(valid_id(id), "invalid Apple Music ID");
+    match kind {
+        "song" => Ok(Source::Song(id.into())),
+        "album" => {
+            if let Some((_, track)) = url.query_pairs().find(|(name, _)| name == "i") {
+                ensure!(valid_id(&track), "invalid track ID");
+                return Ok(Source::Song(track.into_owned()));
+            }
+            Ok(Source::Album {
+                storefront: storefront.to_ascii_lowercase(),
+                id: id.into(),
+            })
+        }
+        _ => Err(anyhow!("expected a song or album link")),
+    }
+}
+
+fn album_track_ids(body: &str, page: &Url, storefront: &str, album: &str) -> Result<Vec<String>> {
+    let html = Html::parse_document(body);
+    let metadata = Selector::parse(r#"head meta[property][content]"#).expect("valid meta selector");
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    let mut track_count = None;
+    for meta in html.select(&metadata) {
+        let tag = meta.value();
+        let Some(content) = tag.attr("content") else {
+            continue;
+        };
+        match tag.attr("property") {
+            Some("music:song_count") => {
+                track_count = content.parse::<usize>().ok();
+                continue;
+            }
+            Some("music:song") => {}
+            _ => continue,
+        }
+        let Ok(url) = page.join(content) else {
+            continue;
+        };
+        let mut parts = url.path().trim_matches('/').split('/');
+        if parts.next() != Some(storefront) {
+            continue;
+        }
+        match parts.next() {
+            Some("song") => {}
+            Some("album") if parts.next_back() == Some(album) => {}
+            _ => continue,
+        }
+        if let Ok(Source::Song(id)) = source(url.as_str())
+            && seen.insert(id.clone())
+        {
+            ids.push(id);
+        }
+    }
+    ensure!(
+        !ids.is_empty(),
+        "no songs found in Apple Music album {album} ({storefront})"
+    );
+    if let Some(expected) = track_count {
+        ensure!(
+            ids.len() == expected,
+            "Apple Music album {album} listed {} of {expected} tracks",
+            ids.len()
+        );
+    }
+    Ok(ids)
+}
+
+async fn album_tracks(client: &Client, storefront: &str, id: &str) -> Result<Vec<String>> {
+    let mut url = Url::parse(&format!("https://music.apple.com/{storefront}/album/{id}"))?;
+    for _ in 0..=3 {
+        let response = client
+            .get(url.as_str())
+            .header(header::ACCEPT, "text/html")
+            .header(header::USER_AGENT, "amdl/0.1")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| anyhow!("{e}"))
+            .context("fetch Apple Music album")?;
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .context("Apple Music album redirect has no location")?;
+            url = url.join(location.to_str()?)?;
+            ensure!(
+                matches!(source(url.as_str())?, Source::Album { storefront: region, id: album }
+                    if region == storefront && album == id),
+                "Apple Music redirected to a different album or storefront"
+            );
+            continue;
+        }
+        ensure!(
+            response.status().is_success(),
+            "Apple Music album HTTP {}",
+            response.status()
+        );
+        let body = response
+            .body()
+            .limit(16 << 20)
+            .timeout(Duration::from_secs(15))
+            .await
+            .map_err(|e| anyhow!("{e}"))
+            .context("read Apple Music album")?;
+        let storefront = storefront.to_owned();
+        let id = id.to_owned();
+        return blocking::unblock(move || {
+            album_track_ids(std::str::from_utf8(&body)?, &url, &storefront, &id)
+        })
+        .await;
+    }
+    Err(anyhow!("too many Apple Music album redirects"))
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum Output {
+    Song { path: PathBuf },
+    Album { paths: Vec<PathBuf> },
+}
+
+pub async fn run(config: &Config, source: Source, codec: Codec) -> Result<Output> {
+    let client = Client::new();
+    match source {
+        Source::Song(id) => Ok(Output::Song {
+            path: download_track(config, &client, &id, codec).await?,
+        }),
+        Source::Album { storefront, id } => {
+            let tracks = album_tracks(&client, &storefront, &id).await?;
+            let mut config = config.clone();
+            config.downloads_dir.push(&id);
+            let mut paths = Vec::with_capacity(tracks.len());
+            for (index, track) in tracks.iter().enumerate() {
+                let path = output_path(&config, track, codec);
+                if !path.is_file() {
+                    download_track(&config, &client, track, codec)
+                        .await
+                        .with_context(|| {
+                            format!("album {id}, track {}/{} ({track})", index + 1, tracks.len())
+                        })?;
+                }
+                paths.push(path);
+            }
+            Ok(Output::Album { paths })
+        }
+    }
+}
+
+fn output_path(config: &Config, id: &str, codec: Codec) -> PathBuf {
+    let ext = if matches!(codec, Codec::Alac) && config.to_flac {
+        "flac"
+    } else {
+        "m4a"
+    };
+    let codec_name = match codec {
+        Codec::Alac => "alac",
+        Codec::Aac => "aac",
+    };
+    config
+        .downloads_dir
+        .join(format!("{id}-{codec_name}.{ext}"))
+}
+
+async fn playlist(client: &Client, url: &Url) -> Result<Vec<u8>> {
+    let response = client
+        .get(url.as_str())
+        .send()
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    ensure!(
+        response.status().is_success(),
+        "playlist HTTP {}",
+        response.status()
+    );
+    Ok(response
+        .body()
+        .limit(8 << 20)
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+        .to_vec())
+}
+
+fn media_url(base: &Url, relative: &str) -> Result<Url> {
+    let url = base.join(relative)?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "invalid media URL"
+    );
+    Ok(url)
+}
+
+async fn append(
+    client: &Client,
+    url: Url,
+    range: Option<&ByteRange>,
+    previous: &mut Option<(Url, u64)>,
+    file: &mut fs::File,
+) -> Result<()> {
+    let mut request = client.get(url.as_str());
+    let mut expected = None;
+    if let Some(range) = range {
+        let start = range
+            .offset
+            .or_else(|| {
+                previous
+                    .as_ref()
+                    .filter(|(last, _)| *last == url)
+                    .map(|(_, end)| *end)
+            })
+            .context("missing byte range offset")?;
+        let end = start
+            .checked_add(range.length)
+            .context("byte range overflow")?;
+        ensure!(end > start, "empty byte range");
+        request = request.header(header::RANGE, format!("bytes={start}-{}", end - 1));
+        expected = Some((start, end));
+        *previous = Some((url, end));
+    } else {
+        *previous = None;
+    }
+    let response = request.send().await.map_err(|e| anyhow!("{e}"))?;
+    if let Some((start, end)) = expected {
+        ensure!(
+            response.status().as_u16() == 206,
+            "media server ignored range"
+        );
+        let prefix = format!("bytes {start}-{}/", end - 1);
+        ensure!(
+            response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|s| s.to_str().ok())
+                .is_some_and(|s| s.starts_with(&prefix)),
+            "incorrect Content-Range"
+        );
+    } else {
+        ensure!(
+            response.status().as_u16() == 200,
+            "media HTTP {}",
+            response.status()
+        );
+    }
+    use futures_lite::StreamExt;
+    let mut payload = response.take_payload();
+    let mut bytes = 0u64;
+    while let Some(chunk) = payload.next().await {
+        let chunk = chunk.map_err(|e| anyhow!("{e}"))?;
+        file.write_all(&chunk)?;
+        bytes += chunk.len() as u64;
+    }
+    ensure!(
+        bytes > 0 && expected.is_none_or(|(start, end)| bytes == end - start),
+        "incomplete media segment"
+    );
+    Ok(())
+}
+
+fn fairplay_keys(body: &[u8]) -> Result<Vec<String>> {
+    let text = std::str::from_utf8(body).context("invalid HLS playlist encoding")?;
+    let mut uris = vec![fairplay::PREFETCH_URI.to_owned()];
+    let mut encrypted = false;
+    let mut fairplay = false;
+    for line in text.lines().map(str::trim) {
+        let Some(attributes) = line.strip_prefix("#EXT-X-KEY:") else {
+            continue;
+        };
+        let mut method = None;
+        let mut uri = None;
+        let mut format = None;
+        // Quoted attributes may contain commas, including Widevine data URIs.
+        let mut quoted = false;
+        for attribute in attributes.split(|ch| {
+            if ch == '"' {
+                quoted = !quoted;
+            }
+            ch == ',' && !quoted
+        }) {
+            let Some((name, value)) = attribute.trim().split_once('=') else {
+                continue;
+            };
+            let value = value.trim().trim_matches('"');
+            match name {
+                "METHOD" => method = Some(value),
+                "URI" => uri = Some(value),
+                "KEYFORMAT" => format = Some(value),
+                _ => {}
+            }
+        }
+        if method == Some("NONE") {
+            continue;
+        }
+        encrypted = true;
+        if method.is_none_or(|method| method == "SAMPLE-AES")
+            && format.is_none_or(|f| f == "com.apple.streamingkeydelivery")
+            && let Some(uri) = uri.filter(|uri| uri.starts_with("skd://"))
+        {
+            fairplay = true;
+            if !uris.iter().any(|key| key == uri) {
+                uris.push(uri.to_owned());
+            }
+        }
+    }
+    ensure!(!encrypted || fairplay, "unsupported HLS encryption");
+    if !encrypted {
+        uris.clear();
+    }
+    Ok(uris)
+}
+
+async fn download_track(
+    config: &Config,
+    client: &Client,
+    id: &str,
+    codec: Codec,
+) -> Result<PathBuf> {
+    let manifest = wrapper::manifest(config, client, id).await?;
+    let master_url = media_url(&manifest, manifest.as_str())?;
+    let master = parse_master_playlist_res(&playlist(client, &master_url).await?)
+        .map_err(|_| anyhow!("invalid master playlist"))?;
+    let variant = master
+        .variants
+        .iter()
+        .filter(|v| {
+            let mut codecs = v
+                .codecs
+                .as_deref()
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim);
+            match codec {
+                Codec::Alac => codecs.any(|c| c == "alac"),
+                Codec::Aac => codecs.any(|c| c == "mp4a.40.2"),
+            }
+        })
+        .max_by_key(|v| v.bandwidth)
+        .context("requested codec unavailable")?;
+    let media = media_url(&master_url, &variant.uri)?;
+    let media_body = playlist(client, &media).await?;
+    let key_uris = fairplay_keys(&media_body)?;
+    let list =
+        parse_media_playlist_res(&media_body).map_err(|_| anyhow!("invalid media playlist"))?;
+    ensure!(
+        list.end_list && !list.segments.is_empty(),
+        "expected a complete track playlist"
+    );
+    ensure!(
+        list.segments[0].map.is_some(),
+        "expected fragmented MP4 audio"
+    );
+    let convert = matches!(codec, Codec::Alac) && config.to_flac;
+    fs::create_dir_all(&config.downloads_dir)?;
+    let dest = output_path(config, id, codec);
+    ensure!(!dest.exists(), "output already exists: {}", dest.display());
+    let mut staged = tempfile::NamedTempFile::new_in(&config.downloads_dir)?;
+    let mut previous = None;
+    let mut init = None;
+    for seg in &list.segments {
+        if let Some(map) = &seg.map {
+            if init.is_none() {
+                let url = media_url(&media, &map.uri)?;
+                let range = map.byte_range.as_ref().map(|range| ByteRange {
+                    length: range.length,
+                    offset: Some(range.offset.unwrap_or(0)),
+                });
+                append(
+                    client,
+                    url,
+                    range.as_ref(),
+                    &mut previous,
+                    staged.as_file_mut(),
+                )
+                .await?;
+                init = Some(map);
+            } else {
+                ensure!(init == Some(map), "multiple MP4 initialization sections");
+            }
+        }
+        append(
+            client,
+            media_url(&media, &seg.uri)?,
+            seg.byte_range.as_ref(),
+            &mut previous,
+            staged.as_file_mut(),
+        )
+        .await?;
+    }
+    if !key_uris.is_empty() {
+        let (returned, plan) = blocking::unblock(move || -> Result<_> {
+            let plan = fairplay_mp4::Plan::read(staged.as_file_mut())?;
+            Ok((staged, plan))
+        })
+        .await
+        .context("parse encrypted MP4")?;
+        let mut keys = std::collections::HashMap::new();
+        for description in plan.descriptions() {
+            let uri = key_uris
+                .get((description - 1) as usize)
+                .context("missing FairPlay URI for MP4 sample description")?;
+            keys.insert(description, wrapper::key(config, client, id, uri).await?);
+        }
+        staged = blocking::unblock(move || -> Result<_> {
+            let mut staged = returned;
+            plan.decrypt(staged.as_file_mut(), &keys)?;
+            Ok(staged)
+        })
+        .await
+        .context("decrypt FairPlay audio samples")?;
+    }
+    staged.as_file().sync_all()?;
+    if convert {
+        let config = config.clone();
+        let output = dest.clone();
+        blocking::unblock(move || flac::encode(&config, staged.path(), &output)).await?;
+    } else {
+        staged.persist_noclobber(&dest)?;
+    }
+    Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fairplay_keys_keep_description_order_across_other_formats() {
+        let playlist = br#"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/P000000000/s1/e1"
+#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,AAAA",KEYFORMAT="widevine"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://song/key"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://song/key"
+"#;
+        assert_eq!(
+            fairplay_keys(playlist).unwrap(),
+            [fairplay::PREFETCH_URI, "skd://song/key"]
+        );
+        assert!(fairplay_keys(br#"#EXT-X-KEY:METHOD=AES-128,URI="key""#).is_err());
+        assert!(fairplay_keys(b"#EXT-X-KEY:METHOD=NONE").unwrap().is_empty());
+    }
+
+    #[test]
+    fn album_share_links_use_the_track_id() {
+        assert!(matches!(
+            source("https://music.apple.com/us/album/title/12?i=34").unwrap(),
+            Source::Song(id) if id == "34"
+        ));
+        assert!(matches!(
+            source("https://music.apple.com/us/song/title/56").unwrap(),
+            Source::Song(id) if id == "56"
+        ));
+        assert!(matches!(
+            source("https://music.apple.com/cn/album/title/12").unwrap(),
+            Source::Album { storefront, id } if storefront == "cn" && id == "12"
+        ));
+        assert!(source("https://example.org/us/song/title/12").is_err());
+    }
+
+    #[test]
+    fn album_tracks_preserve_order_and_exclude_unrelated_links() {
+        let page = Url::parse("https://music.apple.com/cn/album/12").unwrap();
+        let html = r#"
+            <head>
+                <meta property="music:song_count" content="2">
+                <meta property="music:song" content="/cn/song/56">
+                <meta property="music:song" content="/cn/album/12?i=34&amp;l=en">
+                <meta property="music:song" content="/cn/song/56">
+                <meta property="music:song" content="/cn/album/99?i=8">
+                <meta property="music:song" content="https://example.org/cn/song/9">
+            </head>
+            <body><a href="/cn/song/7">Recommendation</a></body>
+        "#;
+        assert_eq!(
+            album_track_ids(html, &page, "cn", "12").unwrap(),
+            ["56", "34"]
+        );
+        assert!(album_track_ids("", &page, "cn", "12").is_err());
+        assert!(
+            album_track_ids(
+                &html.replace("content=\"2\"", "content=\"3\""),
+                &page,
+                "cn",
+                "12"
+            )
+            .is_err()
+        );
+    }
+}
