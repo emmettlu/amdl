@@ -24,6 +24,7 @@ struct Sample {
 pub struct Plan {
     edits: Vec<(u64, [u8; 4])>,
     samples: Vec<Sample>,
+    descriptions: BTreeSet<u32>,
 }
 
 impl Plan {
@@ -31,6 +32,7 @@ impl Plan {
         let mut plan = Self {
             edits: Vec::new(),
             samples: Vec::new(),
+            descriptions: BTreeSet::new(),
         };
         let root = 0..file.metadata()?.len();
         let atoms = atoms(file, root)?;
@@ -93,6 +95,7 @@ impl Plan {
             };
             let mut start = next.body;
             let mut has_run = false;
+            let first_sample = plan.samples.len();
             for child in &children {
                 if &child.kind != b"trun" {
                     plan.hide_encryption_box(file, *child)?;
@@ -144,6 +147,9 @@ impl Plan {
                 }
             }
             ensure!(has_run, "MP4 fragment has no sample run");
+            if plan.samples.len() > first_sample {
+                plan.descriptions.insert(description);
+            }
             for child in fragment {
                 plan.hide_encryption_box(file, child)?;
             }
@@ -218,11 +224,8 @@ impl Plan {
         Ok(())
     }
 
-    pub fn descriptions(&self) -> BTreeSet<u32> {
-        self.samples
-            .iter()
-            .map(|sample| sample.description)
-            .collect()
+    pub fn descriptions(&self) -> impl Iterator<Item = u32> + '_ {
+        self.descriptions.iter().copied()
     }
 
     pub fn decrypt(

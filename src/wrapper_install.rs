@@ -3,9 +3,11 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     fs::File,
-    io::{self, BufReader},
+    io::{self, BufRead, BufReader, Seek},
     path::{Path, PathBuf},
     process::Command,
+    thread,
+    time::Duration,
 };
 
 const WRAPPER_DIR: &str = ".wrapper";
@@ -73,6 +75,56 @@ fn restore_executable(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, permissions)
 }
 
+fn download(package: &Package, path: &Path) -> Result<()> {
+    const MAX_ATTEMPTS: u64 = 3;
+    let endpoint = format!(
+        "repos/AMDL-Web/wrapper/actions/artifacts/{}/zip",
+        package.id
+    );
+    eprintln!(
+        "Downloading wrapper-lite-qemu for {}/{}...",
+        env::consts::OS,
+        env::consts::ARCH
+    );
+    let mut attempt = 1;
+    loop {
+        let output = Command::new("gh")
+            .args(["api", &endpoint])
+            .stdout(File::create(path)?)
+            .output()
+            .context("cannot run GitHub CLI (gh); install it or supply --archive")?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let status = stderr.lines().find_map(|line| {
+            let (_, code) = line.trim_end().strip_suffix(')')?.rsplit_once("(HTTP ")?;
+            code.parse::<u16>().ok()
+        });
+        if let Some(status @ (408 | 429 | 500..=599)) = status
+            && attempt < MAX_ATTEMPTS
+        {
+            let delay = 1 << attempt;
+            eprintln!(
+                "GitHub artifact download failed (HTTP {}). Retrying in {delay}s ({}/{MAX_ATTEMPTS}).",
+                status,
+                attempt + 1
+            );
+            thread::sleep(Duration::from_secs(delay));
+            attempt += 1;
+            continue;
+        }
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "GitHub artifact download failed ({}). Use --archive with the artifact ZIP.",
+                output.status
+            );
+        }
+        bail!("GitHub artifact download failed. Use --archive with the artifact ZIP.\n{detail}");
+    }
+}
+
 pub fn install(archive: Option<&Path>) -> Result<PathBuf> {
     let package = package(env::consts::OS, env::consts::ARCH)?;
     let launcher = default_launcher();
@@ -97,36 +149,25 @@ pub fn install(archive: Option<&Path>) -> Result<PathBuf> {
     let archive = match archive {
         Some(path) => path,
         None => {
-            let output = File::create(&downloaded)?;
-            let endpoint = format!(
-                "repos/AMDL-Web/wrapper/actions/artifacts/{}/zip",
-                package.id
-            );
-            eprintln!(
-                "Downloading wrapper-lite-qemu for {}/{}...",
-                env::consts::OS,
-                env::consts::ARCH
-            );
-            let status = Command::new("gh")
-                .args(["api", &endpoint])
-                .stdout(output)
-                .status()
-                .context("cannot run GitHub CLI (gh); install it or supply --archive")?;
-            ensure!(
-                status.success(),
-                "GitHub artifact download failed ({status})"
-            );
+            download(&package, &downloaded)?;
             &downloaded
         }
     };
     let mut file = BufReader::new(File::open(archive)?);
     let mut sha256 = Sha256::new();
-    io::copy(&mut file, &mut sha256)?;
+    loop {
+        let bytes = file.fill_buf()?;
+        if bytes.is_empty() {
+            break;
+        }
+        sha256.update(bytes);
+        let len = bytes.len();
+        file.consume(len);
+    }
     ensure!(
-        format!("{:x}", sha256.finalize()) == package.sha256,
+        hex::encode(sha256.finalize()) == package.sha256,
         "wrapper archive SHA-256 mismatch"
     );
-    use std::io::Seek;
     file.rewind()?;
     let unpacked = staging.path().join("runtime");
     fs::create_dir(&unpacked)?;

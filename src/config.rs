@@ -1,16 +1,15 @@
 use serde::Deserialize;
 use std::{
-    fs, io,
+    env, fs, io,
     path::{Path, PathBuf},
 };
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    #[serde(alias = "to_flac")]
     pub to_flac: bool,
     pub flac_compression_level: u8,
-    pub wrapper: String,
+    pub wrapper: Box<str>,
     pub wrapper_runtime: Option<PathBuf>,
     pub wrapper_data_dir: PathBuf,
     pub downloads_dir: PathBuf,
@@ -33,14 +32,28 @@ impl Default for Config {
 
 impl Config {
     pub fn load(path: Option<&Path>) -> io::Result<Self> {
-        let Some(path) = path else {
+        if let Some(path) = path {
+            return Self::read(path);
+        }
+        let Some(home) = env::home_dir() else {
             return Ok(Self::default());
         };
-        let config: Self = toml::from_str(&fs::read_to_string(path)?).map_err(io::Error::other)?;
+        match Self::read(&home.join(".config/amdl/config.toml")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            result => result,
+        }
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        let contents = fs::read_to_string(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
+        let config: Self = toml::from_str(&contents)
+            .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
         if config.flac_compression_level > 8 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "flac_compression_level must be 0..=8",
+                format!("{}: flac_compression_level must be 0..=8", path.display()),
             ));
         }
         Ok(config)
@@ -65,6 +78,6 @@ mod tests {
             writeln!(file, "flac_compression_level = {level}").unwrap();
             assert_eq!(Config::load(Some(file.path())).is_ok(), valid);
         }
-        assert!(!Config::load(None).unwrap().to_flac);
+        assert!(!Config::default().to_flac);
     }
 }

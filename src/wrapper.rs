@@ -1,8 +1,12 @@
 use crate::{config::Config, fairplay, wrapper_install};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ntex::client::Client;
+use ntex::client::{
+    Client,
+    error::{ClientError, ConnectError},
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
+    io,
     net::{Ipv4Addr, SocketAddrV4},
     path::Path,
     process::{Child, Command, Stdio},
@@ -14,28 +18,28 @@ use url::Url;
 struct Reply<T> {
     code: i64,
     #[serde(default, deserialize_with = "message")]
-    msg: String,
+    msg: Box<str>,
     data: Option<T>,
 }
 
-fn message<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+fn message<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Box<str>, D::Error> {
+    Ok(Option::<Box<str>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     #[serde(default)]
-    regions: Vec<String>,
+    regions: Vec<Box<str>>,
     #[serde(default)]
-    name: String,
+    name: Box<str>,
     ready: Option<bool>,
     client_count: Option<usize>,
 }
 
 #[derive(Deserialize)]
 struct Manifest {
-    m3u8: String,
+    m3u8: Box<str>,
 }
 
 async fn get<T: serde::de::DeserializeOwned>(client: &Client, url: &Url) -> Result<T> {
@@ -44,7 +48,14 @@ async fn get<T: serde::de::DeserializeOwned>(client: &Client, url: &Url) -> Resu
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| anyhow!("{e}"))?;
+        .map_err(|error| match &*error {
+            ClientError::Connect(ConnectError::Disconnected(Some(source)))
+                if source.kind() == io::ErrorKind::ConnectionRefused =>
+            {
+                io::Error::new(source.kind(), source.to_string()).into()
+            }
+            _ => anyhow!("{error}"),
+        })?;
     let code = response.status();
     let body = response
         .body()
@@ -52,7 +63,7 @@ async fn get<T: serde::de::DeserializeOwned>(client: &Client, url: &Url) -> Resu
         .timeout(Duration::from_secs(15))
         .await
         .map_err(|e| anyhow!("{e}"))?;
-    let reply: Reply<T> = serde_json::from_slice(&body)
+    let reply: Reply<T> = sonic_rs::from_slice(&body)
         .with_context(|| format!("invalid wrapper response (HTTP {code})"))?;
     if !code.is_success() || reply.code != 0 {
         if reply.msg.is_empty() {
@@ -79,8 +90,18 @@ fn endpoint(config: &Config, route: &str) -> Result<Url> {
     Ok(endpoint)
 }
 
-pub async fn status(config: &Config) -> Result<Status> {
-    get(&Client::new(), &endpoint(config, "status")?).await
+pub async fn status(config: &Config) -> Result<Option<Status>> {
+    match get(&Client::new(), &endpoint(config, "status")?).await {
+        Ok(status) => Ok(Some(status)),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|source| source.kind() == io::ErrorKind::ConnectionRefused) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn manifest(config: &Config, client: &Client, id: &str) -> Result<Url> {
@@ -125,27 +146,26 @@ fn runtime(config: &Config) -> Result<Command> {
     Ok(command)
 }
 
-pub async fn login(config: &Config, username: String) -> Result<()> {
+pub fn login(config: &Config, username: &str) -> Result<()> {
     ensure!(
         !username.is_empty() && !username.contains([':', '\0', '\r', '\n']),
         "invalid username"
     );
     let mut command = runtime(config)?;
-    let exit = blocking::unblock(move || -> Result<_> {
-        let password = rpassword::prompt_password("Apple ID password: ")?;
-        ensure!(
-            !password.is_empty() && !password.contains(['\0', '\r', '\n']),
-            "invalid password"
-        );
-        command.arg("--login").arg(format!("{username}:{password}"));
-        Ok(command.status()?)
-    })
-    .await?;
+    let password = rpassword::prompt_password("Apple ID password: ")?;
+    ensure!(
+        !password.is_empty() && !password.contains(['\0', '\r', '\n']),
+        "invalid password"
+    );
+    let exit = command
+        .arg("--login")
+        .arg(format!("{username}:{password}"))
+        .status()?;
     ensure!(exit.success(), "wrapper login failed ({exit})");
     Ok(())
 }
 
-pub async fn run(config: &Config) -> Result<()> {
+pub fn run(config: &Config) -> Result<()> {
     let port = local_port(config)?;
     let mut command = runtime(config)?;
     let port_flag = if is_qemu(command.get_program().as_ref()) {
@@ -161,7 +181,7 @@ pub async fn run(config: &Config) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let exit = blocking::unblock(move || command.status()).await?;
+        let exit = command.status()?;
         ensure!(exit.success(), "wrapper runtime failed ({exit})");
         Ok(())
     }
@@ -218,7 +238,7 @@ impl Managed {
             if let Some(exit) = managed.0.try_wait()? {
                 bail!("wrapper runtime exited before startup ({exit})");
             }
-            if status(config).await.is_ok() && managed.0.try_wait()?.is_none() {
+            if matches!(status(config).await, Ok(Some(_))) && managed.0.try_wait()?.is_none() {
                 return Ok(Some(managed));
             }
             ensure!(

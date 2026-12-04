@@ -2,10 +2,16 @@ use crate::{config::Config, fairplay, fairplay_mp4, flac, wrapper};
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::ValueEnum;
 use m3u8_rs::{ByteRange, parse_master_playlist_res, parse_media_playlist_res};
-use ntex::{client::Client, http::header};
+use ntex::{client::Client, http::header, rt::Arbiter, util::Bytes};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, io::Write, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{BufWriter, Write},
+    path::PathBuf,
+    time::Duration,
+};
 use url::Url;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum)]
@@ -19,14 +25,14 @@ pub enum Codec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Download {
-    pub url: String,
+    pub url: Box<str>,
     #[serde(default)]
     pub codec: Codec,
 }
 
 pub enum Source {
-    Song(String),
-    Album { storefront: String, id: String },
+    Song(Box<str>),
+    Album { storefront: Box<str>, id: Box<str> },
 }
 
 fn valid_id(id: &str) -> bool {
@@ -34,7 +40,10 @@ fn valid_id(id: &str) -> bool {
 }
 
 pub fn source(input: &str) -> Result<Source> {
-    let url = Url::parse(input)?;
+    source_url(&Url::parse(input)?)
+}
+
+fn source_url(url: &Url) -> Result<Source> {
     ensure!(
         url.scheme() == "https"
             && url.host_str() == Some("music.apple.com")
@@ -57,10 +66,10 @@ pub fn source(input: &str) -> Result<Source> {
         "album" => {
             if let Some((_, track)) = url.query_pairs().find(|(name, _)| name == "i") {
                 ensure!(valid_id(&track), "invalid track ID");
-                return Ok(Source::Song(track.into_owned()));
+                return Ok(Source::Song(track.into()));
             }
             Ok(Source::Album {
-                storefront: storefront.to_ascii_lowercase(),
+                storefront: storefront.to_ascii_lowercase().into_boxed_str(),
                 id: id.into(),
             })
         }
@@ -68,7 +77,7 @@ pub fn source(input: &str) -> Result<Source> {
     }
 }
 
-fn album_track_ids(body: &str, page: &Url, storefront: &str, album: &str) -> Result<Vec<String>> {
+fn album_track_ids(body: &str, page: &Url, storefront: &str, album: &str) -> Result<Vec<Box<str>>> {
     let html = Html::parse_document(body);
     let metadata = Selector::parse(r#"head meta[property][content]"#).expect("valid meta selector");
     let mut seen = HashSet::new();
@@ -99,7 +108,7 @@ fn album_track_ids(body: &str, page: &Url, storefront: &str, album: &str) -> Res
             Some("album") if parts.next_back() == Some(album) => {}
             _ => continue,
         }
-        if let Ok(Source::Song(id)) = source(url.as_str())
+        if let Ok(Source::Song(id)) = source_url(&url)
             && seen.insert(id.clone())
         {
             ids.push(id);
@@ -119,7 +128,7 @@ fn album_track_ids(body: &str, page: &Url, storefront: &str, album: &str) -> Res
     Ok(ids)
 }
 
-async fn album_tracks(client: &Client, storefront: &str, id: &str) -> Result<Vec<String>> {
+async fn album_tracks(client: &Client, storefront: &str, id: &str) -> Result<Vec<Box<str>>> {
     let mut url = Url::parse(&format!("https://music.apple.com/{storefront}/album/{id}"))?;
     for _ in 0..=3 {
         let response = client
@@ -138,8 +147,8 @@ async fn album_tracks(client: &Client, storefront: &str, id: &str) -> Result<Vec
                 .context("Apple Music album redirect has no location")?;
             url = url.join(location.to_str()?)?;
             ensure!(
-                matches!(source(url.as_str())?, Source::Album { storefront: region, id: album }
-                    if region == storefront && album == id),
+                matches!(source_url(&url)?, Source::Album { storefront: region, id: album }
+                    if region.as_ref() == storefront && album.as_ref() == id),
                 "Apple Music redirected to a different album or storefront"
             );
             continue;
@@ -156,12 +165,7 @@ async fn album_tracks(client: &Client, storefront: &str, id: &str) -> Result<Vec
             .await
             .map_err(|e| anyhow!("{e}"))
             .context("read Apple Music album")?;
-        let storefront = storefront.to_owned();
-        let id = id.to_owned();
-        return blocking::unblock(move || {
-            album_track_ids(std::str::from_utf8(&body)?, &url, &storefront, &id)
-        })
-        .await;
+        return album_track_ids(std::str::from_utf8(&body)?, &url, storefront, id);
     }
     Err(anyhow!("too many Apple Music album redirects"))
 }
@@ -173,27 +177,58 @@ pub enum Output {
     Album { paths: Vec<PathBuf> },
 }
 
-pub async fn run(config: &Config, source: Source, codec: Codec) -> Result<Output> {
+pub async fn run(
+    config: &Config,
+    worker: &Arbiter,
+    source: Source,
+    codec: Codec,
+) -> Result<Output> {
     let client = Client::new();
     match source {
-        Source::Song(id) => Ok(Output::Song {
-            path: download_track(config, &client, &id, codec).await?,
-        }),
+        Source::Song(id) => {
+            let staged = fetch_track(config, &client, &id, codec).await?;
+            let path = finish_track(config, &client, worker, &id, staged).await?;
+            Ok(Output::Song { path })
+        }
         Source::Album { storefront, id } => {
             let tracks = album_tracks(&client, &storefront, &id).await?;
             let mut config = config.clone();
-            config.downloads_dir.push(&id);
-            let mut paths = Vec::with_capacity(tracks.len());
-            for (index, track) in tracks.iter().enumerate() {
-                let path = output_path(&config, track, codec);
-                if !path.is_file() {
-                    download_track(&config, &client, track, codec)
-                        .await
-                        .with_context(|| {
-                            format!("album {id}, track {}/{} ({track})", index + 1, tracks.len())
-                        })?;
+            config.downloads_dir.push(id.as_ref());
+            let paths: Vec<_> = tracks
+                .iter()
+                .map(|track| output_path(&config, track, codec))
+                .collect();
+            let mut pending = tracks
+                .iter()
+                .zip(&paths)
+                .enumerate()
+                .filter(|(_, (_, path))| !path.is_file())
+                .map(|(index, (track, _))| (index, track.as_ref()));
+            let track_context = |(index, track): (usize, &str)| {
+                format!("album {id}, track {}/{} ({track})", index + 1, tracks.len())
+            };
+            let fetch = async |job: (usize, &str)| {
+                fetch_track(&config, &client, job.1, codec)
+                    .await
+                    .with_context(|| track_context(job))
+            };
+            let finish = async |job: (usize, &str), staged| {
+                finish_track(&config, &client, worker, job.1, staged)
+                    .await
+                    .with_context(|| track_context(job))
+            };
+            if let Some(mut job) = pending.next() {
+                let mut staged = fetch(job).await?;
+                for next in pending {
+                    // A failed download must still let the preceding track finish.
+                    let (_, fetched) = futures_lite::future::try_zip(finish(job, staged), async {
+                        Ok(fetch(next).await)
+                    })
+                    .await?;
+                    staged = fetched?;
+                    job = next;
                 }
-                paths.push(path);
+                finish(job, staged).await?;
             }
             Ok(Output::Album { paths })
         }
@@ -215,7 +250,7 @@ fn output_path(config: &Config, id: &str, codec: Codec) -> PathBuf {
         .join(format!("{id}-{codec_name}.{ext}"))
 }
 
-async fn playlist(client: &Client, url: &Url) -> Result<Vec<u8>> {
+async fn playlist(client: &Client, url: &Url) -> Result<Bytes> {
     let response = client
         .get(url.as_str())
         .send()
@@ -226,12 +261,11 @@ async fn playlist(client: &Client, url: &Url) -> Result<Vec<u8>> {
         "playlist HTTP {}",
         response.status()
     );
-    Ok(response
+    response
         .body()
         .limit(8 << 20)
         .await
-        .map_err(|e| anyhow!("{e}"))?
-        .to_vec())
+        .map_err(|e| anyhow!("{e}"))
 }
 
 fn media_url(base: &Url, relative: &str) -> Result<Url> {
@@ -250,7 +284,7 @@ async fn append(
     url: Url,
     range: Option<&ByteRange>,
     previous: &mut Option<(Url, u64)>,
-    file: &mut fs::File,
+    file: &mut BufWriter<&mut fs::File>,
 ) -> Result<()> {
     let mut request = client.get(url.as_str());
     let mut expected = None;
@@ -311,9 +345,9 @@ async fn append(
     Ok(())
 }
 
-fn fairplay_keys(body: &[u8]) -> Result<Vec<String>> {
+fn fairplay_keys(body: &[u8]) -> Result<Vec<&str>> {
     let text = std::str::from_utf8(body).context("invalid HLS playlist encoding")?;
-    let mut uris = vec![fairplay::PREFETCH_URI.to_owned()];
+    let mut uris = vec![fairplay::PREFETCH_URI];
     let mut encrypted = false;
     let mut fairplay = false;
     for line in text.lines().map(str::trim) {
@@ -351,8 +385,8 @@ fn fairplay_keys(body: &[u8]) -> Result<Vec<String>> {
             && let Some(uri) = uri.filter(|uri| uri.starts_with("skd://"))
         {
             fairplay = true;
-            if !uris.iter().any(|key| key == uri) {
-                uris.push(uri.to_owned());
+            if !uris.contains(&uri) {
+                uris.push(uri);
             }
         }
     }
@@ -363,12 +397,19 @@ fn fairplay_keys(body: &[u8]) -> Result<Vec<String>> {
     Ok(uris)
 }
 
-async fn download_track(
+struct StagedTrack {
+    file: tempfile::NamedTempFile,
+    dest: PathBuf,
+    key_uris: Vec<Box<str>>,
+    convert: bool,
+}
+
+async fn fetch_track(
     config: &Config,
     client: &Client,
     id: &str,
     codec: Codec,
-) -> Result<PathBuf> {
+) -> Result<StagedTrack> {
     let manifest = wrapper::manifest(config, client, id).await?;
     let master_url = media_url(&manifest, manifest.as_str())?;
     let master = parse_master_playlist_res(&playlist(client, &master_url).await?)
@@ -392,7 +433,10 @@ async fn download_track(
         .context("requested codec unavailable")?;
     let media = media_url(&master_url, &variant.uri)?;
     let media_body = playlist(client, &media).await?;
-    let key_uris = fairplay_keys(&media_body)?;
+    let key_uris = fairplay_keys(&media_body)?
+        .into_iter()
+        .map(Box::from)
+        .collect();
     let list =
         parse_media_playlist_res(&media_body).map_err(|_| anyhow!("invalid media playlist"))?;
     ensure!(
@@ -408,6 +452,7 @@ async fn download_track(
     let dest = output_path(config, id, codec);
     ensure!(!dest.exists(), "output already exists: {}", dest.display());
     let mut staged = tempfile::NamedTempFile::new_in(&config.downloads_dir)?;
+    let mut file = BufWriter::with_capacity(64 * 1024, staged.as_file_mut());
     let mut previous = None;
     let mut init = None;
     for seg in &list.segments {
@@ -418,14 +463,7 @@ async fn download_track(
                     length: range.length,
                     offset: Some(range.offset.unwrap_or(0)),
                 });
-                append(
-                    client,
-                    url,
-                    range.as_ref(),
-                    &mut previous,
-                    staged.as_file_mut(),
-                )
-                .await?;
+                append(client, url, range.as_ref(), &mut previous, &mut file).await?;
                 init = Some(map);
             } else {
                 ensure!(init == Some(map), "multiple MP4 initialization sections");
@@ -436,41 +474,72 @@ async fn download_track(
             media_url(&media, &seg.uri)?,
             seg.byte_range.as_ref(),
             &mut previous,
-            staged.as_file_mut(),
+            &mut file,
         )
         .await?;
     }
-    if !key_uris.is_empty() {
-        let (returned, plan) = blocking::unblock(move || -> Result<_> {
-            let plan = fairplay_mp4::Plan::read(staged.as_file_mut())?;
-            Ok((staged, plan))
-        })
-        .await
-        .context("parse encrypted MP4")?;
-        let mut keys = std::collections::HashMap::new();
+    file.flush()?;
+    drop(file);
+    Ok(StagedTrack {
+        file: staged,
+        dest,
+        key_uris,
+        convert,
+    })
+}
+
+async fn finish_track(
+    config: &Config,
+    client: &Client,
+    worker: &Arbiter,
+    id: &str,
+    StagedTrack {
+        mut file,
+        dest,
+        key_uris,
+        convert,
+    }: StagedTrack,
+) -> Result<PathBuf> {
+    let mut keys = HashMap::new();
+    let plan = if key_uris.is_empty() {
+        None
+    } else {
+        let (returned, plan) = worker
+            .handle()
+            .spawn(async move {
+                let plan =
+                    fairplay_mp4::Plan::read(file.as_file_mut()).context("parse encrypted MP4")?;
+                Ok::<_, anyhow::Error>((file, plan))
+            })
+            .await
+            .context("media worker stopped")??;
+        file = returned;
         for description in plan.descriptions() {
             let uri = key_uris
                 .get((description - 1) as usize)
                 .context("missing FairPlay URI for MP4 sample description")?;
             keys.insert(description, wrapper::key(config, client, id, uri).await?);
         }
-        staged = blocking::unblock(move || -> Result<_> {
-            let mut staged = returned;
-            plan.decrypt(staged.as_file_mut(), &keys)?;
-            Ok(staged)
+        Some(plan)
+    };
+    let encode = convert.then(|| (config.ffmpeg.clone(), config.flac_compression_level));
+    worker
+        .handle()
+        .spawn(async move {
+            if let Some(plan) = plan {
+                plan.decrypt(file.as_file_mut(), &keys)
+                    .context("decrypt FairPlay audio samples")?;
+            }
+            if let Some((ffmpeg, level)) = encode {
+                flac::encode(&ffmpeg, level, file.path(), &dest)?;
+            } else {
+                file.as_file().sync_all()?;
+                file.persist_noclobber(&dest)?;
+            }
+            Ok(dest)
         })
         .await
-        .context("decrypt FairPlay audio samples")?;
-    }
-    staged.as_file().sync_all()?;
-    if convert {
-        let config = config.clone();
-        let output = dest.clone();
-        blocking::unblock(move || flac::encode(&config, staged.path(), &output)).await?;
-    } else {
-        staged.persist_noclobber(&dest)?;
-    }
-    Ok(dest)
+        .context("media worker stopped")?
 }
 
 #[cfg(test)]
@@ -497,15 +566,15 @@ mod tests {
     fn album_share_links_use_the_track_id() {
         assert!(matches!(
             source("https://music.apple.com/us/album/title/12?i=34").unwrap(),
-            Source::Song(id) if id == "34"
+            Source::Song(id) if id.as_ref() == "34"
         ));
         assert!(matches!(
             source("https://music.apple.com/us/song/title/56").unwrap(),
-            Source::Song(id) if id == "56"
+            Source::Song(id) if id.as_ref() == "56"
         ));
         assert!(matches!(
             source("https://music.apple.com/cn/album/title/12").unwrap(),
-            Source::Album { storefront, id } if storefront == "cn" && id == "12"
+            Source::Album { storefront, id } if storefront.as_ref() == "cn" && id.as_ref() == "12"
         ));
         assert!(source("https://example.org/us/song/title/12").is_err());
     }
@@ -526,7 +595,7 @@ mod tests {
         "#;
         assert_eq!(
             album_track_ids(html, &page, "cn", "12").unwrap(),
-            ["56", "34"]
+            [Box::<str>::from("56"), Box::from("34")]
         );
         assert!(album_track_ids("", &page, "cn", "12").is_err());
         assert!(

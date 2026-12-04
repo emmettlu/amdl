@@ -12,14 +12,16 @@ use config::Config;
 use download::{Codec, Download};
 use ntex::{
     SharedCfg,
+    rt::Arbiter,
     web::{self, App, HttpResponse, HttpServer},
 };
-use serde_json::json;
+use sonic_rs::json;
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    /// Configuration file (defaults to ~/.config/amdl/config.toml).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -35,7 +37,7 @@ enum Command {
     },
     /// Download a song or an album through the configured Apple Music wrapper.
     Download {
-        url: String,
+        url: Box<str>,
         #[arg(long, value_enum, default_value = "alac")]
         codec: Codec,
     },
@@ -54,28 +56,40 @@ enum WrapperCommand {
         archive: Option<PathBuf>,
     },
     /// Sign in to the configured local runtime.
-    Login { username: String },
+    Login { username: Box<str> },
     /// Run the local wrapper in the foreground.
     Run,
     /// Query the runtime's session status.
     Status,
 }
 
-async fn wrapper_status(config: &Config) -> HttpResponse {
-    match wrapper::status(config).await {
-        Ok(status) => HttpResponse::Ok()
+#[derive(Clone)]
+struct Api {
+    config: Config,
+    worker: Arbiter,
+}
+
+impl web::State for Api {
+    type Error = web::DefaultError;
+}
+
+async fn wrapper_status(api: &Api, _: ()) -> HttpResponse {
+    match wrapper::status(&api.config).await {
+        Ok(Some(status)) => HttpResponse::Ok()
             .header("Cache-Control", "no-store")
             .json(&status),
+        Ok(None) => HttpResponse::BadGateway()
+            .json(&json!({"error": "No wrapper service is listening at the configured address"})),
         Err(e) => HttpResponse::BadGateway().json(&json!({"error": format!("{e:#}")})),
     }
 }
 
-async fn create(request: web::types::Json<Download>, config: &Config) -> HttpResponse {
+async fn create(api: &Api, _: (), request: web::types::Json<Download>) -> HttpResponse {
     let source = match download::source(&request.url) {
         Ok(source) => source,
         Err(e) => return HttpResponse::BadRequest().json(&json!({"error": e.to_string()})),
     };
-    match download::run(config, source, request.codec).await {
+    match download::run(&api.config, &api.worker, source, request.codec).await {
         Ok(output) => HttpResponse::Created().json(&output),
         Err(e) => HttpResponse::BadGateway().json(&json!({"error": format!("{e:#}")})),
     }
@@ -84,36 +98,40 @@ async fn create(request: web::types::Json<Download>, config: &Config) -> HttpRes
 #[ntex::main(signals = true)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let config = Config::load(cli.config.as_deref())?;
     match cli.command {
         Command::Wrapper {
             command: WrapperCommand::Install { archive },
         } => {
-            let path =
-                blocking::unblock(move || wrapper_install::install(archive.as_deref())).await?;
+            let path = wrapper_install::install(archive.as_deref())?;
             println!("{}", path.display());
         }
         Command::Wrapper {
             command: WrapperCommand::Login { username },
         } => {
-            wrapper::login(&config, username).await?;
+            wrapper::login(&config, &username)?;
         }
         Command::Wrapper {
             command: WrapperCommand::Run,
-        } => wrapper::run(&config).await?,
+        } => wrapper::run(&config)?,
         Command::Wrapper {
             command: WrapperCommand::Status,
         } => {
-            println!(
-                "{}",
-                serde_json::to_string(&wrapper::status(&config).await?)?
-            );
+            if let Some(status) = wrapper::status(&config).await? {
+                println!("{}", sonic_rs::to_string(&status)?);
+            } else {
+                println!(
+                    "No wrapper service is listening at the configured address. For a local wrapper, run `amdl wrapper run`."
+                );
+            }
         }
         Command::Download { url, codec } => {
             let source = download::source(&url)?;
             let _runtime = wrapper::Managed::start(&config).await?;
-            match download::run(&config, source, codec).await? {
+            let worker = Arbiter::with_name("amdl-media".into());
+            let result = download::run(&config, &worker, source, codec).await;
+            worker.stop();
+            match result? {
                 download::Output::Song { path } => println!("{}", path.display()),
                 download::Output::Album { paths } => {
                     for path in paths {
@@ -124,28 +142,28 @@ async fn main() -> Result<()> {
         }
         Command::Serve { listen } => {
             let _runtime = wrapper::Managed::start(&config).await?;
-            HttpServer::new(async move |_| {
-                let settings = config.clone();
-                let wrapper_settings = config.clone();
-                App::new()
+            let worker = Arbiter::with_name("amdl-media".into());
+            let api = Api {
+                config,
+                worker: worker.clone(),
+            };
+            let server = HttpServer::new(async move |_| {
+                App::<Api>::new()
                     .route(
                         "/api/v1/wrapper/status",
-                        web::get().to(move || {
-                            let config = wrapper_settings.clone();
-                            async move { wrapper_status(&config).await }
-                        }),
+                        web::get().to_with_state(wrapper_status),
                     )
-                    .route(
-                        "/api/v1/downloads",
-                        web::post().to(move |request| {
-                            let settings = settings.clone();
-                            async move { create(request, &settings).await }
-                        }),
-                    )
+                    .route("/api/v1/downloads", web::post().to_with_state(create))
+                    .build_with(api.clone())
             })
-            .bind(listen, SharedCfg::new("amdl"))?
-            .run()
-            .await?;
+            .workers(1)
+            .bind(listen, SharedCfg::new("amdl"));
+            let result = match server {
+                Ok(server) => server.run().await,
+                Err(error) => Err(error),
+            };
+            worker.stop();
+            result?;
         }
     }
     Ok(())
