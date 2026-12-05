@@ -182,16 +182,23 @@ impl<'a> Netease<'a> {
         Ok(response)
     }
 
-    async fn upload(&self, session: &mut Session, track: Track) -> Result<()> {
-        let mut delay = Millis::from_secs(2);
+    async fn upload(
+        &self,
+        session: &mut Session,
+        track: Track,
+        retry_delay_secs: u32,
+        mut retries_left: u32,
+    ) -> Result<()> {
+        let delay = Millis::from_secs(retry_delay_secs);
         loop {
             match self.upload_once(session, &track).await? {
                 200 => return Ok(()),
-                400 => (),
+                400 if retries_left > 0 => retries_left -= 1,
                 code => bail!("NetEase cloud/pub/v2 returned code {code}"),
             }
-            sleep(delay).await;
-            delay = delay + delay;
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
         }
     }
 
@@ -445,11 +452,29 @@ pub async fn login(client: &Client) -> Result<()> {
 }
 
 pub async fn upload(client: &Client, path: &Path) -> Result<()> {
+    let config = Config::default();
+    upload_with_retry(
+        client,
+        path,
+        config.netease_retry_delay_secs,
+        config.netease_max_retries,
+    )
+    .await
+}
+
+pub(crate) async fn upload_with_retry(
+    client: &Client,
+    path: &Path,
+    retry_delay_secs: u32,
+    max_retries: u32,
+) -> Result<()> {
     let path = path.to_owned();
     let (mut session, track) =
         spawn_blocking(move || Ok::<_, anyhow::Error>((Session::load()?, Track::open(&path)?)))
             .await??;
-    Netease::new(client).upload(&mut session, track).await
+    Netease::new(client)
+        .upload(&mut session, track, retry_delay_secs, max_retries)
+        .await
 }
 
 struct Track {
@@ -654,7 +679,7 @@ mod tests {
                     "/eapi/cloud/pub/v2" => {
                         assert_eq!(data["songid"].as_i64(), Some(15));
                         let attempts = requests.lock().unwrap().iter().filter(|seen| *seen == path).count();
-                        json!({"code": if attempts <= 3 { 400 } else { 200 }})
+                        json!({"code": if attempts == 4 { 200 } else { 400 }})
                     }
                     "/eapi/cloud/upload/check/v2" => {
                         let songs: Value = sonic_rs::from_str(data["songs"].as_str().unwrap()).unwrap();
@@ -694,26 +719,34 @@ mod tests {
         let path = directory.path().join("曲目.flac");
         for audio in [b"audio".as_slice(), b"matched", b"uploaded"] {
             fs::write(&path, audio)?;
-            api.upload(&mut session, Track::open(&path)?).await?;
+            api.upload(&mut session, Track::open(&path)?, 0, 3).await?;
         }
         let error = api
-            .upload(&mut session, Track::open(&path)?)
+            .upload(&mut session, Track::open(&path)?, 0, 3)
             .await
             .expect_err("import must confirm the track");
         assert_eq!(
             error.to_string(),
             "NetEase cloud/user/song/import did not confirm the track"
         );
+        fs::write(&path, b"audio")?;
+        for limit in [0, 1] {
+            let error = api
+                .upload(&mut session, Track::open(&path)?, 0, limit)
+                .await
+                .expect_err("publish retry limit reached");
+            assert_eq!(error.to_string(), "NetEase cloud/pub/v2 returned code 400");
+        }
         let upload_path = format!("/{BUCKET}/folder%2Fobject");
-        let mut expected = [
+        let upload_requests = [
             "/eapi/cloud/upload/check",
             "/weapi/nos/token/alloc",
             "/lbs",
             &upload_path,
             "/eapi/upload/cloud/info/v2",
             "/eapi/cloud/pub/v2",
-        ]
-        .repeat(4);
+        ];
+        let mut expected = upload_requests.repeat(4);
         expected.extend(
             [
                 "/eapi/cloud/upload/check",
@@ -722,6 +755,7 @@ mod tests {
             ]
             .repeat(3),
         );
+        expected.extend(upload_requests.repeat(3));
         assert_eq!(*seen.lock().unwrap(), expected);
         Ok(())
     }

@@ -2,6 +2,7 @@ use crate::{config::Config, netease};
 use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::future::join;
 use ntex::{client::Client, rt::spawn_blocking};
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
@@ -18,6 +19,23 @@ const WORKER_ARG: &str = "--upload-worker";
 static CLI: AtomicBool = AtomicBool::new(false);
 static WORKER: Mutex<Option<Child>> = Mutex::new(None);
 
+#[derive(Serialize, Deserialize)]
+struct Job {
+    path: OsString,
+    retry_delay_secs: u32,
+    max_retries: u32,
+}
+
+impl Job {
+    fn new(config: &Config, path: OsString) -> Self {
+        Self {
+            path,
+            retry_delay_secs: config.netease_retry_delay_secs,
+            max_retries: config.netease_max_retries,
+        }
+    }
+}
+
 pub fn handle_cli() -> Result<bool> {
     if std::env::args_os()
         .nth(1)
@@ -30,9 +48,9 @@ pub fn handle_cli() -> Result<bool> {
     Ok(false)
 }
 
-pub(crate) async fn enqueue(path: &Path) {
-    let owned = path.to_owned();
-    let result = spawn_blocking(move || send(&owned))
+pub(crate) async fn enqueue(config: &Config, path: &Path) {
+    let job = Job::new(config, path.as_os_str().to_owned());
+    let result = spawn_blocking(move || send(job))
         .await
         .map_err(anyhow::Error::from)
         .and_then(|result| result);
@@ -47,13 +65,13 @@ pub(crate) async fn enqueue(path: &Path) {
     }
 }
 
-fn send(path: &Path) -> Result<()> {
+fn send(mut job: Job) -> Result<()> {
     ensure!(
         CLI.load(Ordering::Relaxed),
         "background upload requires the amdl upload worker"
     );
-    let path = std::path::absolute(path)?;
-    let mut line = sonic_rs::to_vec(path.as_os_str())?;
+    job.path = std::path::absolute(&job.path)?.into_os_string();
+    let mut line = sonic_rs::to_vec(&job)?;
     line.push(b'\n');
     let mut worker = WORKER
         .lock()
@@ -93,18 +111,24 @@ fn send(path: &Path) -> Result<()> {
 
 #[ntex::main(thread_pool = 2)]
 async fn run() -> Result<()> {
-    let (sender, receiver) = async_channel::unbounded::<OsString>();
+    let (sender, receiver) = async_channel::unbounded::<Job>();
     let read = spawn_blocking(move || {
         for line in io::stdin().lock().split(b'\n') {
-            sender.try_send(sonic_rs::from_slice(&line?)?)?;
+            let line = line?;
+            let job = sonic_rs::from_slice(&line).or_else(|_| {
+                sonic_rs::from_slice(&line).map(|path| Job::new(&Config::default(), path))
+            })?;
+            sender.try_send(job)?;
         }
         Ok::<_, anyhow::Error>(())
     });
     let upload = async {
         let client = Client::new();
-        while let Ok(path) = receiver.recv().await {
-            let path = Path::new(&path);
-            let result = netease::upload(&client, path).await;
+        while let Ok(job) = receiver.recv().await {
+            let path = Path::new(&job.path);
+            let result =
+                netease::upload_with_retry(&client, path, job.retry_delay_secs, job.max_retries)
+                    .await;
             if let Ok(mut log) = Config::open_log() {
                 let _ = match result {
                     Ok(()) => writeln!(log, "NetEase upload complete for {}", path.display()),

@@ -424,7 +424,7 @@ pub async fn run(
                 fetch_track(config, client, base, (&id, &title), codec, &folder, false).await?;
             let path = finish_track(config, client, base, &id, staged).await?;
             if config.upload_to_netease {
-                upload::enqueue(&path).await;
+                upload::enqueue(config, &path).await;
             }
             Ok(Output::Song { path })
         }
@@ -466,7 +466,7 @@ pub async fn run(
                         .await
                         .with_context(|| context(index))?;
                     if upload {
-                        upload::enqueue(&path).await;
+                        upload::enqueue(config, &path).await;
                     }
                     paths.push(path);
                 }

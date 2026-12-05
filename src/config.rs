@@ -30,6 +30,8 @@ pub struct Config {
     pub wrapper_data_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub upload_to_netease: bool,
+    pub netease_retry_delay_secs: u32,
+    pub netease_max_retries: u32,
     pub ffmpeg: PathBuf,
 }
 
@@ -46,6 +48,8 @@ impl Default for Config {
             wrapper_data_dir: "/data".into(),
             downloads_dir: "downloads".into(),
             upload_to_netease: false,
+            netease_retry_delay_secs: 2,
+            netease_max_retries: 5,
             ffmpeg: "ffmpeg".into(),
         }
     }
@@ -146,15 +150,22 @@ mod tests {
     }
 
     #[test]
-    fn netease_upload_is_opt_in() {
+    fn netease_upload_settings_have_defaults_and_accept_overrides() {
         let example: Config = toml::from_str(include_str!("../amdl.example.toml")).unwrap();
         assert!(!example.upload_to_netease);
-        assert!(!Config::default().upload_to_netease);
-        assert!(
-            toml::from_str::<Config>("upload_to_netease = true")
-                .unwrap()
-                .upload_to_netease
-        );
+        assert_eq!(example.netease_retry_delay_secs, 2);
+        assert_eq!(example.netease_max_retries, 5);
+        let config: Config = toml::from_str("").unwrap();
+        assert!(!config.upload_to_netease);
+        assert_eq!(config.netease_retry_delay_secs, 2);
+        assert_eq!(config.netease_max_retries, 5);
+        let config: Config = toml::from_str(
+            "upload_to_netease = true\nnetease_retry_delay_secs = 7\nnetease_max_retries = 0",
+        )
+        .unwrap();
+        assert!(config.upload_to_netease);
+        assert_eq!(config.netease_retry_delay_secs, 7);
+        assert_eq!(config.netease_max_retries, 0);
     }
 
     #[test]
