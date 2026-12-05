@@ -14,7 +14,7 @@ use ntex::{
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Seek, SeekFrom, Write},
     num::{NonZeroU64, NonZeroUsize},
@@ -48,9 +48,15 @@ pub struct Download {
     pub codec: Codec,
 }
 
-pub enum Source {
-    Song(Box<str>),
-    Album { storefront: [u8; 2], id: Box<str> },
+pub struct Source {
+    storefront: [u8; 2],
+    id: Box<str>,
+    kind: SourceKind,
+}
+
+enum SourceKind {
+    Song(Option<Box<str>>),
+    Album,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -78,67 +84,63 @@ fn source_url(url: &Url) -> Result<Source> {
         .try_into()
         .ok()
         .filter(|value: &[u8; 2]| value.iter().all(u8::is_ascii_alphabetic))
-        .context("invalid storefront")?;
+        .context("invalid storefront")?
+        .map(|byte| byte.to_ascii_lowercase());
     let kind = parts.next().context("expected a song or album link")?;
     let id = parts.next_back().context("missing Apple Music ID")?;
     ensure!(valid_id(id), "invalid Apple Music ID");
-    match kind {
-        "song" => Ok(Source::Song(id.into())),
+    let (id, kind) = match kind {
+        "song" => (id.into(), SourceKind::Song(None)),
         "album" => {
             if let Some((_, track)) = url.query_pairs().find(|(name, _)| name == "i") {
                 ensure!(valid_id(&track), "invalid track ID");
-                return Ok(Source::Song(track.into()));
+                (track.into(), SourceKind::Song(Some(id.into())))
+            } else {
+                (id.into(), SourceKind::Album)
             }
-            Ok(Source::Album {
-                storefront: storefront.map(|byte| byte.to_ascii_lowercase()),
-                id: id.into(),
-            })
         }
-        _ => Err(anyhow!("expected a song or album link")),
-    }
+        _ => return Err(anyhow!("expected a song or album link")),
+    };
+    Ok(Source {
+        storefront,
+        id,
+        kind,
+    })
 }
 
-fn album_track_ids(body: &str, page: &Url, storefront: &str, album: &str) -> Result<Vec<Box<str>>> {
+fn metadata(html: &Html) -> impl Iterator<Item = (&str, &str)> {
     static METADATA: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("meta[property][content]").expect("valid meta selector"));
-    let html = Html::parse_document(body);
-    let head = html
-        .root_element()
-        .child_elements()
-        .find(|element| element.value().name() == "head")
-        .context("Apple Music album has no head")?;
+        LazyLock::new(|| Selector::parse("head meta[property][content]").unwrap());
+    html.select(&METADATA).filter_map(|element| {
+        let tag = element.value();
+        Some((tag.attr("property")?, tag.attr("content")?))
+    })
+}
+
+fn album_track_ids(
+    html: &Html,
+    page: &Url,
+    storefront: [u8; 2],
+    album: &str,
+) -> Result<Vec<Box<str>>> {
     let mut ids = IndexSet::new();
     let mut track_count = None;
-    for meta in head.select(&METADATA) {
-        let tag = meta.value();
-        let content = tag.attr("content").expect("selector requires content");
-        match tag.attr("property") {
-            Some("music:song_count") => {
+    for (property, content) in metadata(html) {
+        match property {
+            "music:song_count" => {
                 track_count = content.parse::<usize>().ok();
                 continue;
             }
-            Some("music:song") => {}
+            "music:song" => {}
             _ => continue,
         }
-        let Ok(url) = page.join(content) else {
-            continue;
-        };
-        let mut parts = url.path().trim_matches('/').split('/');
-        if parts.next() != Some(storefront) {
-            continue;
-        }
-        match parts.next() {
-            Some("song") => {}
-            Some("album") if parts.next_back() == Some(album) => {}
-            _ => continue,
-        }
-        if let Ok(Source::Song(id)) = source_url(&url) {
+        if let Some(id) = album_track_id(page, content, storefront, album) {
             ids.insert(id);
         }
     }
     ensure!(
         !ids.is_empty(),
-        "no songs found in Apple Music album {album} ({storefront})"
+        "no songs found in Apple Music album {album}"
     );
     if let Some(expected) = track_count {
         ensure!(
@@ -150,8 +152,27 @@ fn album_track_ids(body: &str, page: &Url, storefront: &str, album: &str) -> Res
     Ok(ids.into_iter().collect())
 }
 
-async fn album_tracks(client: &Client, storefront: &str, id: &str) -> Result<Vec<Box<str>>> {
-    let mut url = Url::parse(&format!("https://music.apple.com/{storefront}/album/{id}"))?;
+fn album_track_id(page: &Url, link: &str, storefront: [u8; 2], album: &str) -> Option<Box<str>> {
+    let source = source_url(&page.join(link).ok()?).ok()?;
+    match source.kind {
+        SourceKind::Song(parent)
+            if source.storefront == storefront
+                && parent.as_deref().is_none_or(|id| id == album) =>
+        {
+            Some(source.id)
+        }
+        _ => None,
+    }
+}
+
+async fn catalog_page(
+    client: &Client,
+    storefront: [u8; 2],
+    kind: &str,
+    id: &str,
+) -> Result<(Url, Html)> {
+    let region = std::str::from_utf8(&storefront)?;
+    let mut url = Url::parse(&format!("https://music.apple.com/{region}/{kind}/{id}"))?;
     for _ in 0..=3 {
         let response = client
             .get(url.as_str())
@@ -161,23 +182,28 @@ async fn album_tracks(client: &Client, storefront: &str, id: &str) -> Result<Vec
             .send()
             .await
             .map_err(|e| anyhow!("{e}"))
-            .context("fetch Apple Music album")?;
+            .context("fetch Apple Music catalog page")?;
         if response.status().is_redirection() {
             let location = response
                 .headers()
                 .get(header::LOCATION)
-                .context("Apple Music album redirect has no location")?;
+                .context("Apple Music redirect has no location")?;
             url = url.join(location.to_str()?)?;
+            let source = source_url(&url)?;
             ensure!(
-                matches!(source_url(&url)?, Source::Album { storefront: region, id: album }
-                    if region == storefront.as_bytes() && album.as_ref() == id),
-                "Apple Music redirected to a different album or storefront"
+                source.storefront == storefront
+                    && source.id.as_ref() == id
+                    && matches!(
+                        (kind, source.kind),
+                        ("album", SourceKind::Album) | ("song", SourceKind::Song(_))
+                    ),
+                "Apple Music redirected to a different catalog item"
             );
             continue;
         }
         ensure!(
             response.status().is_success(),
-            "Apple Music album HTTP {}",
+            "Apple Music catalog HTTP {}",
             response.status()
         );
         let body = response
@@ -186,10 +212,190 @@ async fn album_tracks(client: &Client, storefront: &str, id: &str) -> Result<Vec
             .timeout(Duration::from_secs(15))
             .await
             .map_err(|e| anyhow!("{e}"))
-            .context("read Apple Music album")?;
-        return album_track_ids(std::str::from_utf8(&body)?, &url, storefront, id);
+            .context("read Apple Music catalog page")?;
+        return Ok((url, Html::parse_document(std::str::from_utf8(&body)?)));
     }
-    Err(anyhow!("too many Apple Music album redirects"))
+    Err(anyhow!("too many Apple Music catalog redirects"))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "@type")]
+enum CatalogMetadata {
+    MusicAlbum {
+        name: Box<str>,
+        #[serde(rename = "byArtist", default)]
+        artists: Vec<Artist>,
+        #[serde(default)]
+        tracks: Vec<CatalogTrack>,
+    },
+    #[serde(alias = "MusicRecording")]
+    MusicComposition { name: Box<str> },
+}
+
+#[derive(Deserialize)]
+struct Artist {
+    name: Box<str>,
+}
+
+#[derive(Deserialize)]
+struct CatalogTrack {
+    name: Box<str>,
+    url: Box<str>,
+}
+
+fn catalog_metadata(html: &Html) -> impl Iterator<Item = CatalogMetadata> {
+    static JSON_LD: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("head script[type='application/ld+json']").unwrap());
+    html.select(&JSON_LD)
+        .filter_map(|node| sonic_rs::from_str(node.text().next()?).ok())
+}
+
+fn safe_name(value: &str, limit: usize) -> String {
+    let mut name = String::new();
+    for ch in value.trim().chars() {
+        let ch = if ch.is_control() || "/\\:*?\"<>|".contains(ch) {
+            '_'
+        } else {
+            ch
+        };
+        if name.len() + ch.len_utf8() > limit {
+            break;
+        }
+        name.push(ch);
+    }
+    let mut name = name.trim_matches([' ', '.']).to_owned();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']) || matches!(n, "¹" | "²" | "³"))
+    {
+        name.insert(0, '_');
+    }
+    name
+}
+
+struct Album {
+    folder: String,
+    tracks: Vec<(Box<str>, String)>,
+}
+
+fn album_details(html: &Html, page: &Url, storefront: [u8; 2], id: &str) -> Result<Album> {
+    static SUBTITLE: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("[data-testid='product-subtitles']").unwrap());
+    let ids = album_track_ids(html, page, storefront, id)?;
+    let mut folder = id.to_owned();
+    let mut names = HashMap::new();
+    if let Some(CatalogMetadata::MusicAlbum {
+        name,
+        artists,
+        tracks,
+    }) = catalog_metadata(html).find(|entry| matches!(entry, CatalogMetadata::MusicAlbum { .. }))
+    {
+        let mut artist = artists
+            .iter()
+            .map(|artist| artist.name.as_ref())
+            .filter(|name| !name.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" & ");
+        if artist.is_empty()
+            && let Some(subtitle) = html.select(&SUBTITLE).next()
+        {
+            artist = subtitle.text().collect();
+        }
+        let artist = safe_name(&artist, 110);
+        let name = safe_name(&name, 110);
+        if !artist.is_empty() && !name.is_empty() {
+            folder = format!("{artist}-{name}");
+        }
+        for track in tracks {
+            if let Some(track_id) = album_track_id(page, &track.url, storefront, id) {
+                names.insert(track_id, safe_name(&track.name, 180));
+            }
+        }
+    }
+    let mut used = HashSet::new();
+    let tracks = ids
+        .into_iter()
+        .map(|id| {
+            let mut title = names
+                .remove(&id)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| id.to_string());
+            if !used.insert(title.to_lowercase()) {
+                title.push('-');
+                title.push_str(&id);
+                while !used.insert(title.to_lowercase()) {
+                    title.push('_');
+                }
+            }
+            (id, title)
+        })
+        .collect();
+    Ok(Album { folder, tracks })
+}
+
+async fn album(client: &Client, storefront: [u8; 2], id: &str) -> Result<Album> {
+    let (page, html) = catalog_page(client, storefront, "album", id).await?;
+    album_details(&html, &page, storefront, id)
+}
+
+async fn song_names(
+    client: &Client,
+    storefront: [u8; 2],
+    id: &str,
+    mut album_id: Option<Box<str>>,
+) -> (String, String) {
+    let mut title = id.to_owned();
+    if album_id.is_none()
+        && let Ok((page, html)) = catalog_page(client, storefront, "song", id).await
+    {
+        album_id = metadata(&html)
+            .find(|(property, _)| *property == "music:album")
+            .and_then(|(_, url)| page.join(url).ok())
+            .and_then(|url| {
+                let source = source_url(&url).ok()?;
+                if source.storefront != storefront {
+                    return None;
+                }
+                match source.kind {
+                    SourceKind::Song(album) if source.id.as_ref() == id => album,
+                    SourceKind::Album => Some(source.id),
+                    _ => None,
+                }
+            });
+        if let Some(name) = catalog_metadata(&html)
+            .find_map(|entry| match entry {
+                CatalogMetadata::MusicComposition { name } => Some(safe_name(&name, 180)),
+                _ => None,
+            })
+            .filter(|name| !name.is_empty())
+        {
+            title = name;
+        }
+    }
+    if let Some(album_id) = album_id {
+        if let Ok(album) = album(client, storefront, &album_id).await {
+            if let Some((_, name)) = album
+                .tracks
+                .into_iter()
+                .find(|(track, _)| track.as_ref() == id)
+            {
+                title = name;
+            }
+            return (album.folder, title);
+        }
+        return (album_id.into_string(), title);
+    }
+    (id.to_owned(), title)
 }
 
 #[derive(Serialize)]
@@ -208,26 +414,32 @@ pub async fn run(
 ) -> Result<Output> {
     let encode = (matches!(codec, Codec::Alac) && config.to_flac)
         .then_some((config.ffmpeg.as_path(), config.flac_compression_level));
-    match source {
-        Source::Song(id) => {
-            let path = output_path(&config.downloads_dir, &id, codec, encode.is_some());
+    let Source {
+        storefront,
+        id,
+        kind,
+    } = source;
+    match kind {
+        SourceKind::Song(album) => {
+            let (folder, title) = song_names(client, storefront, &id, album).await;
+            let folder = config.downloads_dir.join(folder);
+            let path = output_path(&folder, &title, codec, encode.is_some());
             ensure!(
                 !path.try_exists()?,
                 "output already exists: {}",
                 path.display()
             );
-            create_output_dir(config.downloads_dir.clone()).await?;
-            let staged =
-                fetch_track(config, client, base, &id, codec, &config.downloads_dir).await?;
+            create_output_dir(folder.clone()).await?;
+            let staged = fetch_track(config, client, base, &id, codec, &folder).await?;
             finish_track(client, base, &id, staged, &path, encode).await?;
             Ok(Output::Song { path })
         }
-        Source::Album { storefront, id } => {
-            let tracks = album_tracks(client, std::str::from_utf8(&storefront)?, &id).await?;
-            let folder = config.downloads_dir.join(id.as_ref());
+        SourceKind::Album => {
+            let Album { folder, tracks } = album(client, storefront, &id).await?;
+            let folder = config.downloads_dir.join(folder);
             let paths: Vec<_> = tracks
                 .iter()
-                .map(|track| output_path(&folder, track, codec, encode.is_some()))
+                .map(|(_, title)| output_path(&folder, title, codec, encode.is_some()))
                 .collect();
             let pending = |(index, path): (usize, &PathBuf)| match path.metadata() {
                 Ok(meta) if meta.is_file() => None,
@@ -241,20 +453,27 @@ pub async fn run(
                     "album {id}, track {}/{} ({})",
                     index + 1,
                     paths.len(),
-                    tracks[index]
+                    tracks[index].0
                 )
             };
             let fetch = async |job: Result<usize>| {
                 let index = job?;
-                let staged = fetch_track(config, client, base, &tracks[index], codec, &folder)
+                let staged = fetch_track(config, client, base, &tracks[index].0, codec, &folder)
                     .await
                     .with_context(|| context(index))?;
                 Ok::<_, anyhow::Error>((index, staged))
             };
             let finish = async |(index, staged): (usize, StagedTrack)| {
-                finish_track(client, base, &tracks[index], staged, &paths[index], encode)
-                    .await
-                    .with_context(|| context(index))
+                finish_track(
+                    client,
+                    base,
+                    &tracks[index].0,
+                    staged,
+                    &paths[index],
+                    encode,
+                )
+                .await
+                .with_context(|| context(index))
             };
             if let Some(first) = jobs.next() {
                 let first = first?;
@@ -277,13 +496,13 @@ async fn create_output_dir(folder: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn output_path(folder: &Path, id: &str, codec: Codec, flac: bool) -> PathBuf {
+fn output_path(folder: &Path, name: &str, codec: Codec, flac: bool) -> PathBuf {
     let suffix = match (codec, flac) {
-        (Codec::Alac, true) => "alac.flac",
-        (Codec::Alac, false) => "alac.m4a",
-        (Codec::Aac, _) => "aac.m4a",
+        (Codec::Alac, true) => ".flac",
+        (Codec::Alac, false) => "-alac.m4a",
+        (Codec::Aac, _) => "-aac.m4a",
     };
-    folder.join(format!("{id}-{suffix}"))
+    folder.join(format!("{name}{suffix}"))
 }
 
 async fn playlist(client: &Client, url: &Url) -> Result<Bytes> {
@@ -801,21 +1020,22 @@ end.mp4
     fn album_share_links_use_the_track_id() {
         assert!(matches!(
             source("https://music.apple.com/us/album/title/12?i=34").unwrap(),
-            Source::Song(id) if id.as_ref() == "34"
+            Source { storefront, id, kind: SourceKind::Song(Some(album)) }
+                if storefront == *b"us" && id.as_ref() == "34" && album.as_ref() == "12"
         ));
         assert!(matches!(
             source("https://music.apple.com/us/song/title/56").unwrap(),
-            Source::Song(id) if id.as_ref() == "56"
+            Source { id, kind: SourceKind::Song(None), .. } if id.as_ref() == "56"
         ));
         assert!(matches!(
             source("https://music.apple.com/cn/album/title/12").unwrap(),
-            Source::Album { storefront, id } if storefront == *b"cn" && id.as_ref() == "12"
+            Source { storefront, id, kind: SourceKind::Album } if storefront == *b"cn" && id.as_ref() == "12"
         ));
         assert!(source("https://example.org/us/song/title/12").is_err());
     }
 
     #[test]
-    fn album_tracks_preserve_order_and_exclude_unrelated_links() {
+    fn album_names_preserve_track_order_and_prevent_filename_collisions() {
         let page = Url::parse("https://music.apple.com/cn/album/12").unwrap();
         let html = r#"
             <head>
@@ -825,19 +1045,52 @@ end.mp4
                 <meta property="music:song" content="/cn/song/56">
                 <meta property="music:song" content="/cn/album/99?i=8">
                 <meta property="music:song" content="https://example.org/cn/song/9">
+                <script type="application/ld+json">
+                {"@type":"MusicAlbum","name":"XXX","byArtist":[{"name":"陈立"}],"tracks":[
+                    {"name":"intro","url":"/cn/song/56"},
+                    {"name":"Intro","url":"/cn/song/34"}
+                ]}
+                </script>
             </head>
             <body><a href="/cn/song/7">Recommendation</a></body>
         "#;
+        let album = album_details(&Html::parse_document(html), &page, *b"cn", "12").unwrap();
+        assert_eq!(album.folder, "陈立-XXX");
         assert_eq!(
-            album_track_ids(html, &page, "cn", "12").unwrap(),
-            [Box::<str>::from("56"), Box::from("34")]
+            album.tracks,
+            [
+                (Box::<str>::from("56"), "intro".to_owned()),
+                (Box::from("34"), "Intro-34".to_owned())
+            ]
         );
-        assert!(album_track_ids("", &page, "cn", "12").is_err());
+        assert_eq!(
+            output_path(
+                Path::new(&album.folder),
+                &album.tracks[0].1,
+                Codec::Alac,
+                true
+            ),
+            Path::new("陈立-XXX").join("intro.flac")
+        );
+        assert_eq!(safe_name(" ../CON: /a\\b ", 180), "_CON_ _a_b");
+        assert_eq!(safe_name("CON.txt", 180), "_CON.txt");
+        assert_eq!(safe_name("..", 180), "");
+        let compilation = html.replace(r#"[{"name":"陈立"}]"#, "[]").replace(
+            "<body>",
+            r#"<body><div data-testid="product-subtitles">群星</div>"#,
+        );
+        assert_eq!(
+            album_details(&Html::parse_document(&compilation), &page, *b"cn", "12")
+                .unwrap()
+                .folder,
+            "群星-XXX"
+        );
+        assert!(album_details(&Html::parse_document(""), &page, *b"cn", "12").is_err());
         assert!(
-            album_track_ids(
-                &html.replace("content=\"2\"", "content=\"3\""),
+            album_details(
+                &Html::parse_document(&html.replace("content=\"2\"", "content=\"3\"")),
                 &page,
-                "cn",
+                *b"cn",
                 "12"
             )
             .is_err()
