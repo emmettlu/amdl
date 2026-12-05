@@ -183,6 +183,16 @@ impl<'a> Netease<'a> {
     }
 
     async fn upload(&self, session: &mut Session, track: Track) -> Result<()> {
+        let mut code = self.upload_once(session, &track).await?;
+        if code == 400 {
+            sleep(Duration::from_secs(1)).await;
+            code = self.upload_once(session, &track).await?;
+        }
+        ensure!(code == 200, "NetEase cloud/pub/v2 returned code {code}");
+        Ok(())
+    }
+
+    async fn upload_once(&self, session: &mut Session, track: &Track) -> Result<i64> {
         let check = self.call(session, "cloud/upload/check", json!({
             "bitrate": BITRATE.to_string(), "ext": "", "length": track.size, "md5": track.md5,
             "songId": "0", "version": 1
@@ -207,7 +217,7 @@ impl<'a> Netease<'a> {
                 .and_then(|data| data.get(0))
                 .context("cloud upload match missing")?;
             match number(matched.get("upload")) {
-                Some(1) => return Ok(()),
+                Some(1) => return Ok(200),
                 Some(0) => {}
                 _ => bail!("matched track cannot be imported into NetEase Cloud Music"),
             }
@@ -222,7 +232,7 @@ impl<'a> Netease<'a> {
                 json!({"uploadType": 0, "songs": songs}),
             )
             .await?;
-            return Ok(());
+            return Ok(200);
         }
 
         let song_id = field(&check, "songId")?;
@@ -253,7 +263,12 @@ impl<'a> Netease<'a> {
             .context("invalid NOS upload token")?;
         let resource_id = field(allocation, "resourceId")?;
         self.upload_bytes(
-            &track.md5, &track.ext, object, token, track.file, track.size,
+            &track.md5,
+            &track.ext,
+            object,
+            token,
+            track.file.try_clone()?,
+            track.size,
         )
         .await?;
         let uploaded = self
@@ -267,13 +282,14 @@ impl<'a> Netease<'a> {
                 }),
             )
             .await?;
-        self.call(
-            session,
-            "cloud/pub/v2",
-            json!({"songid": field(&uploaded, "songId")?}),
-        )
-        .await?;
-        Ok(())
+        let published = self
+            .request(
+                session,
+                "cloud/pub/v2",
+                json!({"songid": field(&uploaded, "songId")?}),
+            )
+            .await?;
+        number(published.get("code")).context("NetEase cloud/pub/v2 response has no code")
     }
 
     async fn upload_bytes(
@@ -282,7 +298,7 @@ impl<'a> Netease<'a> {
         ext: &str,
         object: &str,
         token: &str,
-        file: File,
+        mut file: File,
         size: u64,
     ) -> Result<()> {
         let lookup = self
@@ -323,6 +339,11 @@ impl<'a> Netease<'a> {
             ("complete", "true"),
             ("version", "1.0"),
         ]);
+        let file = spawn_blocking(move || {
+            file.rewind()?;
+            Ok::<_, io::Error>(file)
+        })
+        .await??;
         let stream = stream::try_unfold(file.take(size), |mut file| async move {
             if file.limit() == 0 {
                 return Ok(None);
@@ -448,7 +469,6 @@ impl Track {
             hash.update(&chunk[..read]);
         }
         ensure!(size > 0, "audio file is empty");
-        file.rewind()?;
         let tags = Probe::open(path).ok().and_then(|probe| {
             probe
                 .options(
@@ -624,7 +644,8 @@ mod tests {
                     }
                     "/eapi/cloud/pub/v2" => {
                         assert_eq!(data["songid"].as_i64(), Some(15));
-                        json!({"code": 200})
+                        let attempts = requests.lock().unwrap().iter().filter(|seen| *seen == path).count();
+                        json!({"code": if attempts == 1 { 400 } else { 200 }})
                     }
                     "/eapi/cloud/upload/check/v2" => json!({"code": 200, "data": [{"songId": 16, "upload": 0}]}),
                     "/eapi/cloud/user/song/import" => {
@@ -660,6 +681,12 @@ mod tests {
         assert_eq!(
             *seen.lock().unwrap(),
             [
+                "/eapi/cloud/upload/check",
+                "/weapi/nos/token/alloc",
+                "/lbs",
+                &format!("/{BUCKET}/folder%2Fobject"),
+                "/eapi/upload/cloud/info/v2",
+                "/eapi/cloud/pub/v2",
                 "/eapi/cloud/upload/check",
                 "/weapi/nos/token/alloc",
                 "/lbs",
