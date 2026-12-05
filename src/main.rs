@@ -3,6 +3,8 @@ mod download;
 mod fairplay;
 mod fairplay_mp4;
 mod flac;
+mod netease;
+mod upload;
 mod wrapper;
 mod wrapper_install;
 
@@ -52,6 +54,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(subcommand, about = "Sign in to NetEase Cloud Music.")]
+    Netease(NeteaseCommand),
     #[command(subcommand, about = "Manage the local Apple Music runtime.")]
     Wrapper(WrapperCommand),
     #[command(about = "Download a song or an album through the configured Apple Music wrapper.")]
@@ -69,6 +73,12 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
     },
+}
+
+#[derive(Subcommand)]
+enum NeteaseCommand {
+    #[command(about = "Sign in using a QR code.")]
+    Login,
 }
 
 #[derive(Subcommand)]
@@ -285,12 +295,24 @@ async fn serve(config: Config, base: Arc<Result<Url>>, listen: SocketAddr) -> Re
     Ok(())
 }
 
-#[ntex::main(signals = true)]
-async fn main() -> Result<ExitCode> {
+fn main() -> Result<ExitCode> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == upload::WORKER_ARG)
+    {
+        upload::run()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    run()
+}
+
+#[ntex::main(signals = true, thread_pool = 8)]
+async fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let config = Config::load(cli.config.as_deref())?;
     let client = http_client(config.download_concurrency);
     match cli.command {
+        Command::Netease(NeteaseCommand::Login) => netease::login(&client).await?,
         Command::Wrapper(command) => match command {
             WrapperCommand::Install { archive } => {
                 let launcher = wrapper_install::install(

@@ -52,7 +52,7 @@ impl Default for Config {
 }
 
 impl Config {
-    fn directory() -> Option<PathBuf> {
+    pub(crate) fn directory() -> Option<PathBuf> {
         env::home_dir().map(|home| home.join(".config").join("amdl"))
     }
 

@@ -1,6 +1,6 @@
 use crate::{
     config::{Codec, Config},
-    fairplay, fairplay_mp4, flac, wrapper,
+    fairplay, fairplay_mp4, flac, upload, wrapper,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::{StreamExt, future::try_join, stream};
@@ -10,11 +10,12 @@ use m3u8_rs::{
     parse_media_playlist_res,
 };
 use ntex::{
+    channel::mpsc,
     client::{Client, ClientResponse},
     http::header,
     rt::spawn_blocking,
     time::timeout,
-    util::{Bytes, BytesMut},
+    util::{Bytes, BytesMut, Counter},
 };
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,6 @@ use std::{
     io::{self, Seek, SeekFrom, Write},
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     rc::Rc,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
@@ -423,12 +423,15 @@ pub async fn run(
             let staged =
                 fetch_track(config, client, base, (&id, &title), codec, &folder, false).await?;
             let path = finish_track(config, client, base, &id, staged).await?;
+            if config.upload_to_netease {
+                upload::enqueue(&path).await;
+            }
             Ok(Output::Song { path })
         }
         SourceKind::Album => {
             let Album { folder, tracks } = album(client, storefront, &id).await?;
             let folder = config.downloads_dir.join(folder);
-            let mut paths = Vec::with_capacity(tracks.len());
+            create_output_dir(folder.clone()).await?;
             let context = |index: usize| {
                 format!(
                     "album {id}, track {}/{} ({})",
@@ -437,29 +440,39 @@ pub async fn run(
                     tracks[index].0
                 )
             };
-            let fetch = async |(index, (id, title)): (usize, &(Box<str>, String))| {
-                let staged = fetch_track(config, client, base, (id, title), codec, &folder, true)
-                    .await
-                    .with_context(|| context(index))?;
-                Ok::<_, anyhow::Error>((index, staged))
-            };
-            let finish = async |(index, staged): (usize, PreparedTrack)| {
-                finish_track(config, client, base, &tracks[index].0, staged)
-                    .await
-                    .with_context(|| context(index))
-            };
-            let mut jobs = tracks.iter().enumerate();
-            if let Some(first) = jobs.next() {
-                create_output_dir(folder.clone()).await?;
-                let mut staged = fetch(first).await?;
-                for next in jobs {
-                    let (path, fetched) =
-                        try_join(finish(staged), async { Ok(fetch(next).await) }).await?;
-                    paths.push(path);
-                    staged = fetched?;
+            let (staged_tx, staged_rx) = mpsc::channel();
+            let fetch = async {
+                let staged_tx = staged_tx;
+                let capacity = Counter::new(1);
+                for (index, (id, title)) in tracks.iter().enumerate() {
+                    let slot = capacity.acquire().await;
+                    let track =
+                        fetch_track(config, client, base, (id, title), codec, &folder, true).await;
+                    let failed = track.is_err();
+                    if staged_tx.send((index, track, slot)).is_err() || failed {
+                        break;
+                    }
                 }
-                paths.push(finish(staged).await?);
-            }
+                Ok(())
+            };
+            let finish = async {
+                let staged_rx = staged_rx;
+                let mut paths = Vec::with_capacity(tracks.len());
+                while let Some((index, track, slot)) = staged_rx.recv().await {
+                    drop(slot);
+                    let track = track.with_context(|| context(index))?;
+                    let upload = config.upload_to_netease && track.1.is_some();
+                    let path = finish_track(config, client, base, &tracks[index].0, track)
+                        .await
+                        .with_context(|| context(index))?;
+                    if upload {
+                        upload::enqueue(&path).await;
+                    }
+                    paths.push(path);
+                }
+                Ok::<_, anyhow::Error>(paths)
+            };
+            let (_, paths) = try_join(fetch, finish).await?;
             Ok(Output::Album { paths })
         }
     }
@@ -960,7 +973,6 @@ async fn finish_track(
         .await??;
     }
     let encode = to_flac.then(|| (config.ffmpeg.clone(), config.flac_compression_level));
-    let upload = config.upload_to_netease;
     spawn_blocking(move || {
         if let Some((ffmpeg, level)) = encode {
             let _encoder = FLAC_ENCODER
@@ -974,45 +986,9 @@ async fn finish_track(
         }
         file.as_file().sync_all()?;
         file.persist_noclobber(&dest)?;
-        if upload {
-            upload_to_netease(&dest);
-        }
         Ok(dest)
     })
     .await?
-}
-
-fn upload_to_netease(path: &Path) {
-    let mut log = Config::open_log().ok();
-    let output = || {
-        log.as_ref()
-            .and_then(|file| file.try_clone().ok())
-            .map_or_else(Stdio::null, Stdio::from)
-    };
-    let result = (|| -> Result<()> {
-        let cli = if cfg!(windows) {
-            "ncm-cli.cmd"
-        } else {
-            "ncm-cli"
-        };
-        let status = Command::new(cli)
-            .args(["cloudupload", "upload", "--"])
-            .arg(std::path::absolute(path)?)
-            .stdin(Stdio::null())
-            .stdout(output())
-            .stderr(output())
-            .status()
-            .with_context(|| format!("cannot run {cli}"))?;
-        ensure!(status.success(), "{cli} exited with {status}");
-        Ok(())
-    })();
-    if let (Err(error), Some(log)) = (result, &mut log) {
-        let _ = writeln!(
-            log,
-            "NetEase upload failed for {}: {error:#}",
-            path.display()
-        );
-    }
 }
 
 #[cfg(test)]
