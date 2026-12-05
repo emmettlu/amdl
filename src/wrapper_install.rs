@@ -23,8 +23,7 @@ use std::{
 use url::Url;
 
 const WRAPPER_DIR: &str = ".wrapper";
-const WRAPPER_RELEASE: &str =
-    "https://github.com/emmettlu/amdl/releases/download/wrapper-lite-qemu-8885e67ac96b";
+const WRAPPER_RELEASE: &str = "https://github.com/emmettlu/amdl/releases/download/none";
 const DOWNLOAD_IDLE: Duration = Duration::from_secs(45);
 const MIB: f64 = (1 << 20) as f64;
 #[cfg(windows)]
