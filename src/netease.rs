@@ -17,7 +17,7 @@ use ntex::{
         header,
     },
     rt::spawn_blocking,
-    time::{sleep, timeout},
+    time::{Millis, sleep, timeout},
     util::Bytes,
 };
 use num_bigint::BigUint;
@@ -183,13 +183,16 @@ impl<'a> Netease<'a> {
     }
 
     async fn upload(&self, session: &mut Session, track: Track) -> Result<()> {
-        let mut code = self.upload_once(session, &track).await?;
-        if code == 400 {
-            sleep(Duration::from_secs(2)).await;
-            code = self.upload_once(session, &track).await?;
+        let mut delay = Millis::from_secs(2);
+        loop {
+            match self.upload_once(session, &track).await? {
+                200 => return Ok(()),
+                400 => (),
+                code => bail!("NetEase cloud/pub/v2 returned code {code}"),
+            }
+            sleep(delay).await;
+            delay = delay + delay;
         }
-        ensure!(code == 200, "NetEase cloud/pub/v2 returned code {code}");
-        Ok(())
     }
 
     async fn upload_once(&self, session: &mut Session, track: &Track) -> Result<i64> {
@@ -645,7 +648,7 @@ mod tests {
                     "/eapi/cloud/pub/v2" => {
                         assert_eq!(data["songid"].as_i64(), Some(15));
                         let attempts = requests.lock().unwrap().iter().filter(|seen| *seen == path).count();
-                        json!({"code": if attempts == 1 { 400 } else { 200 }})
+                        json!({"code": if attempts <= 3 { 400 } else { 200 }})
                     }
                     "/eapi/cloud/upload/check/v2" => json!({"code": 200, "data": [{"songId": 16, "upload": 0}]}),
                     "/eapi/cloud/user/song/import" => {
@@ -678,26 +681,22 @@ mod tests {
             fs::write(&path, audio)?;
             api.upload(&mut session, Track::open(&path)?).await?;
         }
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [
-                "/eapi/cloud/upload/check",
-                "/weapi/nos/token/alloc",
-                "/lbs",
-                &format!("/{BUCKET}/folder%2Fobject"),
-                "/eapi/upload/cloud/info/v2",
-                "/eapi/cloud/pub/v2",
-                "/eapi/cloud/upload/check",
-                "/weapi/nos/token/alloc",
-                "/lbs",
-                &format!("/{BUCKET}/folder%2Fobject"),
-                "/eapi/upload/cloud/info/v2",
-                "/eapi/cloud/pub/v2",
-                "/eapi/cloud/upload/check",
-                "/eapi/cloud/upload/check/v2",
-                "/eapi/cloud/user/song/import",
-            ]
-        );
+        let upload_path = format!("/{BUCKET}/folder%2Fobject");
+        let mut expected = [
+            "/eapi/cloud/upload/check",
+            "/weapi/nos/token/alloc",
+            "/lbs",
+            &upload_path,
+            "/eapi/upload/cloud/info/v2",
+            "/eapi/cloud/pub/v2",
+        ]
+        .repeat(4);
+        expected.extend([
+            "/eapi/cloud/upload/check",
+            "/eapi/cloud/upload/check/v2",
+            "/eapi/cloud/user/song/import",
+        ]);
+        assert_eq!(*seen.lock().unwrap(), expected);
         Ok(())
     }
 }
