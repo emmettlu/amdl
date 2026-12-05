@@ -1,7 +1,4 @@
-use crate::{
-    config::{Codec, Config},
-    fairplay, fairplay_mp4, flac, upload, wrapper,
-};
+use crate::{config::Config, fairplay, fairplay_mp4, flac, upload, wrapper};
 use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::{StreamExt, future::try_join, stream};
 use indexmap::IndexSet;
@@ -42,7 +39,7 @@ static FLAC_ENCODER: Mutex<()> = Mutex::new(());
 #[serde(deny_unknown_fields)]
 pub struct Download {
     pub url: Box<str>,
-    pub codec: Option<Codec>,
+    pub prefer_quality: Option<bool>,
 }
 
 pub struct Source {
@@ -407,9 +404,9 @@ pub async fn run(
     client: &Client,
     base: &Url,
     source: Source,
-    codec: Option<Codec>,
+    prefer_quality: Option<bool>,
 ) -> Result<Output> {
-    let codec = codec.unwrap_or(config.codec);
+    let prefer_quality = prefer_quality.unwrap_or(config.prefer_quality);
     let Source {
         storefront,
         id,
@@ -420,8 +417,16 @@ pub async fn run(
             let (folder, title) = song_names(client, storefront, &id, album).await;
             let folder = config.downloads_dir.join(folder);
             create_output_dir(folder.clone()).await?;
-            let staged =
-                fetch_track(config, client, base, (&id, &title), codec, &folder, false).await?;
+            let staged = fetch_track(
+                config,
+                client,
+                base,
+                (&id, &title),
+                prefer_quality,
+                &folder,
+                false,
+            )
+            .await?;
             let path = finish_track(config, client, base, &id, staged).await?;
             if config.upload_to_netease {
                 upload::enqueue(config, &path).await;
@@ -446,8 +451,16 @@ pub async fn run(
                 let capacity = Counter::new(1);
                 for (index, (id, title)) in tracks.iter().enumerate() {
                     let slot = capacity.acquire().await;
-                    let track =
-                        fetch_track(config, client, base, (id, title), codec, &folder, true).await;
+                    let track = fetch_track(
+                        config,
+                        client,
+                        base,
+                        (id, title),
+                        prefer_quality,
+                        &folder,
+                        true,
+                    )
+                    .await;
                     let failed = track.is_err();
                     if staged_tx.send((index, track, slot)).is_err() || failed {
                         break;
@@ -491,15 +504,6 @@ enum AudioFormat {
     Ac3,
 }
 
-impl From<Codec> for AudioFormat {
-    fn from(codec: Codec) -> Self {
-        match codec {
-            Codec::Alac => Self::Alac,
-            Codec::Aac => Self::Aac,
-        }
-    }
-}
-
 fn output_path(folder: &Path, name: &str, format: AudioFormat, to_flac: bool) -> PathBuf {
     let suffix = match format {
         AudioFormat::Alac if to_flac => ".flac",
@@ -513,10 +517,9 @@ fn output_path(folder: &Path, name: &str, format: AudioFormat, to_flac: bool) ->
 
 fn select_variant(
     master: &MasterPlaylist,
-    codec: Codec,
+    prefer_quality: bool,
     prefer_dolby: bool,
 ) -> Result<(&str, AudioFormat)> {
-    let ordinary = AudioFormat::from(codec);
     master
         .variants
         .iter()
@@ -527,10 +530,12 @@ fn select_variant(
                 .as_ref()?
                 .split(',')
                 .filter_map(|codec| match codec.trim() {
-                    "ec-3" | "ec+3" if prefer_dolby => Some((2, AudioFormat::Eac3)),
-                    "ac-3" if prefer_dolby => Some((1, AudioFormat::Ac3)),
-                    "alac" if ordinary == AudioFormat::Alac => Some((0, ordinary)),
-                    "mp4a.40.2" if ordinary == AudioFormat::Aac => Some((0, ordinary)),
+                    "ec-3" | "ec+3" if prefer_dolby => Some((3, AudioFormat::Eac3)),
+                    "ac-3" if prefer_dolby => Some((2, AudioFormat::Ac3)),
+                    "alac" => Some((u8::from(prefer_quality), AudioFormat::Alac)),
+                    "mp4a.40.2" | "mp4a.40.5" | "mp4a.40.29" | "mp4a.40.42" => {
+                        Some((u8::from(!prefer_quality), AudioFormat::Aac))
+                    }
                     _ => None,
                 })
                 .max_by_key(|(priority, _)| *priority)?;
@@ -551,11 +556,16 @@ fn select_variant(
                 })
                 .max_by_key(|(key, _)| *key);
             let ((joc, _), uri) = rendition.unwrap_or(((false, false), &variant.uri));
-            (!uri.is_empty()).then_some(((priority, joc, variant.bandwidth), uri, format))
+            let bandwidth = if prefer_quality || priority >= 2 {
+                variant.bandwidth
+            } else {
+                u64::MAX - variant.bandwidth
+            };
+            (!uri.is_empty()).then_some(((priority, joc, bandwidth), uri, format))
         })
         .max_by_key(|(key, _, _)| *key)
         .map(|(_, uri, format)| (uri, format))
-        .context("requested codec unavailable")
+        .context("no supported audio variant available")
 }
 
 async fn playlist(client: &Client, url: &Url) -> Result<Bytes> {
@@ -867,13 +877,13 @@ async fn track_media(
     client: &Client,
     base: &Url,
     id: &str,
-    codec: Codec,
+    prefer_quality: bool,
     prefer_dolby: bool,
 ) -> Result<(Url, AudioFormat)> {
     let master_url = media_url(wrapper::manifest(base, client, id).await?)?;
     let master = parse_master_playlist_res(&playlist(client, &master_url).await?)
         .map_err(|_| anyhow!("invalid master playlist"))?;
-    let (uri, format) = select_variant(&master, codec, prefer_dolby)?;
+    let (uri, format) = select_variant(&master, prefer_quality, prefer_dolby)?;
     Ok((media_url(master_url.join(uri)?)?, format))
 }
 
@@ -882,18 +892,23 @@ async fn fetch_track(
     client: &Client,
     base: &Url,
     (id, title): (&str, &str),
-    codec: Codec,
+    prefer_quality: bool,
     folder: &Path,
     reuse_existing: bool,
 ) -> Result<PreparedTrack> {
-    let selected = if config.prefer_dolby {
-        Some(track_media(client, base, id, codec, true).await?)
-    } else {
-        None
-    };
-    let format = selected
-        .as_ref()
-        .map_or(AudioFormat::from(codec), |(_, format)| *format);
+    if reuse_existing && !config.prefer_dolby {
+        let preferred = if prefer_quality {
+            AudioFormat::Alac
+        } else {
+            AudioFormat::Aac
+        };
+        let path = output_path(folder, title, preferred, config.to_flac);
+        if path.is_file() {
+            return Ok((path, None));
+        }
+    }
+    let (media, format) =
+        track_media(client, base, id, prefer_quality, config.prefer_dolby).await?;
     let to_flac = config.to_flac && format == AudioFormat::Alac;
     let path = output_path(folder, title, format, to_flac);
     match path.metadata() {
@@ -902,10 +917,6 @@ async fn fetch_track(
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
         Err(_) => {}
     }
-    let media = match selected {
-        Some((media, _)) => media,
-        None => track_media(client, base, id, codec, false).await?.0,
-    };
     let (list, key_uris) = {
         let body = playlist(client, &media).await?;
         let keys = fairplay_keys(&body)?.into_iter().map(Box::from).collect();
@@ -996,7 +1007,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dolby_preference_uses_atmos_then_ac3_then_the_configured_codec() {
+    fn dolby_preference_takes_priority_over_ordinary_quality() {
         let playlist = br#"#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="atmos",NAME="Atmos",URI="atmos.m3u8",CHANNELS="16/JOC"
 #EXT-X-STREAM-INF:BANDWIDTH=500,CODECS="ec-3",AUDIO="atmos"
@@ -1011,27 +1022,61 @@ alac.m3u8
 aac.m3u8
 "#;
         let mut master = parse_master_playlist_res(playlist).unwrap();
-        assert_eq!(
-            select_variant(&master, Codec::Alac, true).unwrap(),
-            ("atmos.m3u8", AudioFormat::Eac3)
-        );
-        assert_eq!(
-            select_variant(&master, Codec::Alac, false).unwrap(),
-            ("alac.m3u8", AudioFormat::Alac)
-        );
+        for prefer_quality in [true, false] {
+            assert_eq!(
+                select_variant(&master, prefer_quality, true).unwrap(),
+                ("atmos.m3u8", AudioFormat::Eac3)
+            );
+        }
         master.variants.drain(..2);
         assert_eq!(
-            select_variant(&master, Codec::Aac, true).unwrap(),
+            select_variant(&master, false, true).unwrap(),
             ("ac3.m3u8", AudioFormat::Ac3)
         );
         master.variants.remove(0);
         assert_eq!(
-            select_variant(&master, Codec::Aac, true).unwrap(),
+            select_variant(&master, false, true).unwrap(),
             ("aac.m3u8", AudioFormat::Aac)
         );
         assert_eq!(
             output_path(Path::new("album"), "intro", AudioFormat::Eac3, true),
             Path::new("album").join("intro-eac3.m4a")
+        );
+    }
+
+    #[test]
+    fn quality_preference_ranks_formats_and_falls_back_to_available_audio() {
+        let playlist = br#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000,CODECS="alac"
+alac-high.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS="alac"
+alac-low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=256,CODECS="mp4a.40.2"
+aac-high.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=64,CODECS="mp4a.40.5"
+aac-low.m3u8
+"#;
+        let mut master = parse_master_playlist_res(playlist).unwrap();
+        assert_eq!(
+            select_variant(&master, true, false).unwrap(),
+            ("alac-high.m3u8", AudioFormat::Alac)
+        );
+        assert_eq!(
+            select_variant(&master, false, false).unwrap(),
+            ("aac-low.m3u8", AudioFormat::Aac)
+        );
+        master.variants.drain(..2);
+        let (uri, format) = select_variant(&master, true, false).unwrap();
+        assert_eq!(uri, "aac-high.m3u8");
+        assert_eq!(
+            output_path(Path::new("album"), "intro", format, true),
+            Path::new("album").join("intro-aac.m4a")
+        );
+        let mut master = parse_master_playlist_res(playlist).unwrap();
+        master.variants.truncate(2);
+        assert_eq!(
+            select_variant(&master, false, false).unwrap(),
+            ("alac-low.m3u8", AudioFormat::Alac)
         );
     }
 

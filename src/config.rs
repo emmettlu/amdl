@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use clap::ValueEnum;
 use serde::Deserialize;
 use std::{
     env, fs,
@@ -9,20 +8,12 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Default, Deserialize, ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum Codec {
-    #[default]
-    Alac,
-    Aac,
-}
-
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub download_concurrency: NonZeroUsize,
     pub prefer_dolby: bool,
-    pub codec: Codec,
+    pub prefer_quality: bool,
     pub to_flac: bool,
     pub flac_compression_level: u8,
     pub wrapper: Box<str>,
@@ -40,7 +31,7 @@ impl Default for Config {
         Self {
             download_concurrency: NonZeroUsize::new(16).unwrap(),
             prefer_dolby: false,
-            codec: Codec::default(),
+            prefer_quality: true,
             to_flac: false,
             flac_compression_level: 5,
             wrapper: "http://127.0.0.1:12340".into(),
@@ -91,8 +82,24 @@ impl Config {
         let contents = fs::read_to_string(path).map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", path.display()))
         })?;
-        let mut config: Self = toml::from_str(&contents)
-            .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
+        let parse_error = |error| io::Error::other(format!("{}: {error}", path.display()));
+        let mut values: toml::Table = toml::from_str(&contents).map_err(parse_error)?;
+        if let Some(codec) = values.remove("codec") {
+            let prefer_quality = match codec.as_str() {
+                Some("alac") => true,
+                Some("aac") => false,
+                _ => {
+                    return Err(io::Error::other(format!(
+                        "{}: invalid legacy codec",
+                        path.display()
+                    )));
+                }
+            };
+            values
+                .entry("prefer_quality")
+                .or_insert(prefer_quality.into());
+        }
+        let mut config: Self = values.try_into().map_err(parse_error)?;
         if config.flac_compression_level > 8 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -139,14 +146,29 @@ mod tests {
     }
 
     #[test]
-    fn config_accepts_dolby_preference_and_a_fallback_codec() {
+    fn config_accepts_dolby_and_quality_preferences() {
         let example: Config = toml::from_str(include_str!("../amdl.example.toml")).unwrap();
         assert!(!example.prefer_dolby);
-        assert!(matches!(example.codec, Codec::Alac));
-        let config: Config = toml::from_str("prefer_dolby = true\ncodec = \"aac\"").unwrap();
+        assert!(example.prefer_quality);
+        assert!(Config::default().prefer_quality);
+        let config: Config = toml::from_str("prefer_dolby = true\nprefer_quality = false").unwrap();
         assert!(config.prefer_dolby);
-        assert!(matches!(config.codec, Codec::Aac));
-        assert!(toml::from_str::<Config>("codec = \"ec-3\"").is_err());
+        assert!(!config.prefer_quality);
+        assert!(toml::from_str::<Config>("prefer_quality = \"aac\"").is_err());
+    }
+
+    #[test]
+    fn config_loads_legacy_codec_as_a_quality_preference() -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        for (contents, expected) in [
+            ("codec = \"alac\"", true),
+            ("codec = \"aac\"", false),
+            ("codec = \"aac\"\nprefer_quality = true", true),
+        ] {
+            fs::write(file.path(), contents)?;
+            assert_eq!(Config::load(Some(file.path()))?.prefer_quality, expected);
+        }
+        Ok(())
     }
 
     #[test]

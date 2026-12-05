@@ -1,5 +1,5 @@
 use amdl::{
-    config::{Codec, Config},
+    config::Config,
     download::{self, Download},
     netease, upload, wrapper,
 };
@@ -38,6 +38,12 @@ struct Cli {
         help = "Configuration file (defaults to ~/.config/amdl/config.toml)."
     )]
     config: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        help = "Override the configured audio quality preference."
+    )]
+    prefer_quality: Option<bool>,
     #[command(subcommand)]
     command: Command,
 }
@@ -49,15 +55,7 @@ enum Command {
     #[command(subcommand, about = "Manage the local Apple Music runtime.")]
     Wrapper(WrapperCommand),
     #[command(about = "Download a song or an album through the configured Apple Music wrapper.")]
-    Download {
-        url: Box<str>,
-        #[arg(
-            long,
-            value_enum,
-            help = "Override the configured fallback audio codec."
-        )]
-        codec: Option<Codec>,
-    },
+    Download { url: Box<str> },
     #[command(about = "Serve the download API.")]
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -82,12 +80,6 @@ enum WrapperCommand {
     Login { username: Box<str> },
     #[command(about = "Start the local wrapper and read Apple Music links from stdin.")]
     Run {
-        #[arg(
-            long,
-            value_enum,
-            help = "Override the configured fallback audio codec in this session."
-        )]
-        codec: Option<Codec>,
         #[arg(
             long,
             help = "Run the wrapper service in the foreground without reading links."
@@ -144,7 +136,15 @@ async fn create(api: &ApiState, _: (), request: web::types::Json<Download>) -> H
         Err(error) => return api_error(StatusCode::BAD_GATEWAY, format_args!("{error:#}")),
     };
     let _slot = api.jobs.clone().acquire().await;
-    match download::run(&api.config, &api.client, base, source, request.codec).await {
+    match download::run(
+        &api.config,
+        &api.client,
+        base,
+        source,
+        request.prefer_quality,
+    )
+    .await
+    {
         Ok(output) => HttpResponse::Created().json(&output),
         Err(error) => api_error(StatusCode::BAD_GATEWAY, format_args!("{error:#}")),
     }
@@ -159,9 +159,8 @@ async fn download_and_print(
     client: &Client,
     base: &Url,
     source: download::Source,
-    codec: Option<Codec>,
 ) -> Result<()> {
-    let output = download::run(config, client, base, source, codec).await?;
+    let output = download::run(config, client, base, source, None).await?;
     let paths = match &output {
         download::Output::Song { path } => std::slice::from_ref(path),
         download::Output::Album { paths } => paths,
@@ -172,13 +171,7 @@ async fn download_and_print(
     Ok(())
 }
 
-async fn read_links(
-    config: &Config,
-    client: &Client,
-    base: &Url,
-    codec: Option<Codec>,
-    mut log: &File,
-) -> Result<()> {
+async fn read_links(config: &Config, client: &Client, base: &Url, mut log: &File) -> Result<()> {
     let show_prompt = io::stdin().is_terminal();
     if show_prompt {
         eprintln!("Enter Apple Music links separated by spaces. Type exit to quit.");
@@ -212,7 +205,7 @@ async fn read_links(
         }
         for url in input.split_whitespace() {
             let result = match download::source(url) {
-                Ok(source) => download_and_print(config, client, base, source, codec).await,
+                Ok(source) => download_and_print(config, client, base, source).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
@@ -222,12 +215,7 @@ async fn read_links(
     }
 }
 
-async fn wrapper_repl(
-    config: &Config,
-    client: &Client,
-    codec: Option<Codec>,
-    log: &File,
-) -> Result<()> {
+async fn wrapper_repl(config: &Config, client: &Client, log: &File) -> Result<()> {
     let base = wrapper::url(config)?;
     let mut runtime = match select(
         wrapper::shutdown_signal(),
@@ -240,7 +228,7 @@ async fn wrapper_repl(
     };
     let repl = select(
         runtime.wait_for_exit(),
-        read_links(config, client, &base, codec, log),
+        read_links(config, client, &base, log),
     );
     let result = select(wrapper::shutdown_signal(), async {
         repl.await.into_inner()
@@ -285,7 +273,10 @@ fn main() -> Result<ExitCode> {
 #[ntex::main(signals = true, thread_pool = 8)]
 async fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let config = Config::load(cli.config.as_deref())?;
+    let mut config = Config::load(cli.config.as_deref())?;
+    if let Some(prefer_quality) = cli.prefer_quality {
+        config.prefer_quality = prefer_quality;
+    }
     let client = http_client(config.download_concurrency);
     match cli.command {
         Command::Netease(NeteaseCommand::Login) => netease::login(&client).await?,
@@ -299,12 +290,12 @@ async fn run() -> Result<ExitCode> {
             WrapperCommand::Login { username } => {
                 wrapper::login(&config, &client, &username).await?
             }
-            WrapperCommand::Run { codec, no_repl } => {
+            WrapperCommand::Run { no_repl } => {
                 if no_repl {
                     wrapper::run(&config, &wrapper::url(&config)?, &client).await?;
                 } else {
                     let mut log = Config::open_log()?;
-                    if let Err(error) = wrapper_repl(&config, &client, codec, &log).await {
+                    if let Err(error) = wrapper_repl(&config, &client, &log).await {
                         log.write_all(format!("{error:#}\n").as_bytes())?;
                         return Ok(ExitCode::FAILURE);
                     }
@@ -320,11 +311,11 @@ async fn run() -> Result<ExitCode> {
                 }
             }
         },
-        Command::Download { url, codec } => {
+        Command::Download { url } => {
             let source = download::source(&url)?;
             let base = wrapper::url(&config);
             let runtime = wrapper::Managed::start(&config, &base, &client).await?;
-            let result = download_and_print(&config, &client, &base?, source, codec).await;
+            let result = download_and_print(&config, &client, &base?, source).await;
             runtime.close().await;
             result?;
         }
