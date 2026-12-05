@@ -24,6 +24,7 @@ use std::{
     io::{self, Seek, SeekFrom, Write},
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     rc::Rc,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
@@ -959,6 +960,7 @@ async fn finish_track(
         .await??;
     }
     let encode = to_flac.then(|| (config.ffmpeg.clone(), config.flac_compression_level));
+    let upload = config.upload_to_netease;
     spawn_blocking(move || {
         if let Some((ffmpeg, level)) = encode {
             let _encoder = FLAC_ENCODER
@@ -972,9 +974,45 @@ async fn finish_track(
         }
         file.as_file().sync_all()?;
         file.persist_noclobber(&dest)?;
+        if upload {
+            upload_to_netease(&dest);
+        }
         Ok(dest)
     })
     .await?
+}
+
+fn upload_to_netease(path: &Path) {
+    let mut log = Config::open_log().ok();
+    let output = || {
+        log.as_ref()
+            .and_then(|file| file.try_clone().ok())
+            .map_or_else(Stdio::null, Stdio::from)
+    };
+    let result = (|| -> Result<()> {
+        let cli = if cfg!(windows) {
+            "ncm-cli.cmd"
+        } else {
+            "ncm-cli"
+        };
+        let status = Command::new(cli)
+            .args(["cloudupload", "upload", "--"])
+            .arg(std::path::absolute(path)?)
+            .stdin(Stdio::null())
+            .stdout(output())
+            .stderr(output())
+            .status()
+            .with_context(|| format!("cannot run {cli}"))?;
+        ensure!(status.success(), "{cli} exited with {status}");
+        Ok(())
+    })();
+    if let (Err(error), Some(log)) = (result, &mut log) {
+        let _ = writeln!(
+            log,
+            "NetEase upload failed for {}: {error:#}",
+            path.display()
+        );
+    }
 }
 
 #[cfg(test)]

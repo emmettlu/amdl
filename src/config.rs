@@ -29,6 +29,7 @@ pub struct Config {
     pub wrapper_runtime: Option<PathBuf>,
     pub wrapper_data_dir: PathBuf,
     pub downloads_dir: PathBuf,
+    pub upload_to_netease: bool,
     pub ffmpeg: PathBuf,
 }
 
@@ -44,6 +45,7 @@ impl Default for Config {
             wrapper_runtime: None,
             wrapper_data_dir: "/data".into(),
             downloads_dir: "downloads".into(),
+            upload_to_netease: false,
             ffmpeg: "ffmpeg".into(),
         }
     }
@@ -141,6 +143,18 @@ mod tests {
         assert!(config.prefer_dolby);
         assert!(matches!(config.codec, Codec::Aac));
         assert!(toml::from_str::<Config>("codec = \"ec-3\"").is_err());
+    }
+
+    #[test]
+    fn netease_upload_is_opt_in() {
+        let example: Config = toml::from_str(include_str!("../amdl.example.toml")).unwrap();
+        assert!(!example.upload_to_netease);
+        assert!(!Config::default().upload_to_netease);
+        assert!(
+            toml::from_str::<Config>("upload_to_netease = true")
+                .unwrap()
+                .upload_to_netease
+        );
     }
 
     #[test]
