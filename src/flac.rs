@@ -3,25 +3,12 @@ use std::{
     path::Path,
     process::{Command, Stdio},
 };
+use tempfile::NamedTempFile;
 
-/// Encode in the destination directory so publication cannot expose a partial file.
-pub fn encode(ffmpeg: &Path, level: u8, source: &Path, destination: &Path) -> io::Result<()> {
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let staged = tempfile::NamedTempFile::new_in(parent)?;
+pub fn encode(ffmpeg: &Path, level: u8, source: &Path, parent: &Path) -> io::Result<NamedTempFile> {
+    let staged = NamedTempFile::new_in(parent)?;
     let output = Command::new(ffmpeg)
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-threads:a",
-            "1",
-            "-i",
-        ])
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(source)
         .args([
             "-map",
@@ -36,14 +23,12 @@ pub fn encode(ffmpeg: &Path, level: u8, source: &Path, destination: &Path) -> io
             "attached_pic",
             "-c:a",
             "flac",
-            "-threads:a",
-            "1",
             "-compression_level",
         ])
         .arg(level.to_string())
         .args(["-f", "flac"])
         .arg(staged.path())
-        .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
@@ -52,7 +37,5 @@ pub fn encode(ffmpeg: &Path, level: u8, source: &Path, destination: &Path) -> io
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    staged.as_file().sync_all()?;
-    staged.persist_noclobber(destination)?;
-    Ok(())
+    Ok(staged)
 }

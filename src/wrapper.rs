@@ -5,26 +5,28 @@ use ntex::client::{
     Client,
     error::{ClientError, ConnectError},
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use ntex::{
+    http::StatusCode,
+    rt::spawn_blocking,
+    time::{sleep, timeout},
+};
+use serde::{Deserialize, Serialize};
+use sonic_rs::LazyValue;
 use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
+    num::NonZeroU16,
     path::Path,
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use url::Url;
 
 #[derive(Deserialize)]
 struct Reply<T> {
     code: i64,
-    #[serde(default, deserialize_with = "message")]
-    msg: Box<str>,
+    msg: Option<Box<str>>,
     data: Option<T>,
-}
-
-fn message<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Box<str>, D::Error> {
-    Ok(Option::<Box<str>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -43,7 +45,11 @@ struct Manifest {
     m3u8: Box<str>,
 }
 
-async fn get<T: serde::de::DeserializeOwned>(client: &Client, url: &Url) -> Result<T> {
+async fn get<T>(
+    client: &Client,
+    url: &Url,
+    decode: impl FnOnce(&[u8], StatusCode) -> Result<T>,
+) -> Result<T> {
     let response = client
         .get(url.as_str())
         .timeout(Duration::from_secs(15))
@@ -64,35 +70,47 @@ async fn get<T: serde::de::DeserializeOwned>(client: &Client, url: &Url) -> Resu
         .timeout(Duration::from_secs(15))
         .await
         .map_err(|e| anyhow!("{e}"))?;
-    let reply: Reply<T> = sonic_rs::from_slice(&body)
+    decode(&body, code)
+}
+
+fn parse_reply<'a, T: Deserialize<'a>>(body: &'a [u8], code: StatusCode) -> Result<T> {
+    let reply: Reply<T> = sonic_rs::from_slice(body)
         .with_context(|| format!("invalid wrapper response (HTTP {code})"))?;
     if !code.is_success() || reply.code != 0 {
-        if reply.msg.is_empty() {
-            bail!("wrapper HTTP {code} (code {})", reply.code);
+        if let Some(msg) = reply.msg.filter(|msg| !msg.is_empty()) {
+            bail!("wrapper HTTP {code}: {msg}");
         }
-        bail!("wrapper HTTP {code}: {}", reply.msg);
+        bail!("wrapper HTTP {code} (code {})", reply.code);
     }
     reply.data.context("wrapper returned no data")
 }
 
-fn endpoint(config: &Config, route: &str) -> Result<Url> {
-    let mut endpoint = Url::parse(&config.wrapper).context("invalid wrapper URL")?;
+pub fn url(config: &Config) -> Result<Url> {
+    let url = Url::parse(&config.wrapper).context("invalid wrapper URL")?;
     ensure!(
-        matches!(endpoint.scheme(), "http" | "https"),
+        matches!(url.scheme(), "http" | "https"),
         "expected HTTP wrapper URL"
     );
-    endpoint.set_query(None);
-    endpoint.set_fragment(None);
-    endpoint
-        .path_segments_mut()
-        .map_err(|_| anyhow!("invalid wrapper URL"))?
-        .pop_if_empty()
-        .push(route);
-    Ok(endpoint)
+    Ok(url)
 }
 
-pub async fn status(config: &Config) -> Result<Option<Status>> {
-    match get(&Client::new(), &endpoint(config, "status")?).await {
+fn endpoint(base: &Url, route: &str) -> Url {
+    let mut url = base.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    url.path_segments_mut()
+        .expect("HTTP URL has path segments")
+        .pop_if_empty()
+        .push(route);
+    url
+}
+
+pub async fn status(base: &Url, client: &Client) -> Result<Option<Status>> {
+    match get(client, &endpoint(base, "status"), |body, code| {
+        parse_reply::<Status>(body, code)
+    })
+    .await
+    {
         Ok(status) => Ok(Some(status)),
         Err(error)
             if error
@@ -105,17 +123,19 @@ pub async fn status(config: &Config) -> Result<Option<Status>> {
     }
 }
 
-pub async fn manifest(config: &Config, client: &Client, id: &str) -> Result<Url> {
-    let mut url = endpoint(config, "m3u8")?;
+pub async fn manifest(base: &Url, client: &Client, id: &str) -> Result<Url> {
+    let mut url = endpoint(base, "m3u8");
     url.query_pairs_mut().append_pair("adamId", id);
-    let reply: Manifest = get(client, &url)
-        .await
-        .context("wrapper manifest request")?;
+    let reply = get(client, &url, |body, code| {
+        parse_reply::<Manifest>(body, code)
+    })
+    .await
+    .context("wrapper manifest request")?;
     Ok(url.join(&reply.m3u8)?)
 }
 
-pub async fn key(config: &Config, client: &Client, id: &str, uri: &str) -> Result<fairplay::Key> {
-    let mut url = endpoint(config, "key")?;
+pub async fn key(base: &Url, client: &Client, id: &str, uri: &str) -> Result<fairplay::Key> {
+    let mut url = endpoint(base, "key");
     let id = if uri == fairplay::PREFETCH_URI {
         "0"
     } else {
@@ -125,25 +145,22 @@ pub async fn key(config: &Config, client: &Client, id: &str, uri: &str) -> Resul
         .append_pair("adamId", id)
         .append_pair("uri", uri)
         .append_pair("format", "aes128cbc");
-    let data = get(client, &url)
-        .await
-        .context("wrapper FairPlay key request")?;
-    fairplay::Key::parse(&data)
+    get(client, &url, |body, code| {
+        fairplay::Key::parse(&parse_reply::<LazyValue<'_>>(body, code)?)
+    })
+    .await
+    .context("wrapper FairPlay key request")
 }
 
-async fn runtime(config: &Config) -> Result<Command> {
-    let default_path;
-    let path = if let Some(path) = config.wrapper_runtime.as_deref() {
-        path
-    } else {
-        default_path = wrapper_install::install(None, config.download_concurrency).await?;
-        &default_path
+async fn runtime(config: &Config, client: &Client) -> Result<Command> {
+    let path = match &config.wrapper_runtime {
+        Some(path) => path.clone(),
+        None => wrapper_install::install(None, config.download_concurrency, client).await?,
     };
     let path = path
         .canonicalize()
         .with_context(|| format!("cannot resolve wrapper runtime {}", path.display()))?;
     let mut command = Command::new(&path);
-    // The launcher finds rootfs and other assets relative to its directory.
     command.current_dir(
         path.parent()
             .context("wrapper runtime has no parent directory")?,
@@ -152,12 +169,12 @@ async fn runtime(config: &Config) -> Result<Command> {
     Ok(command)
 }
 
-pub async fn login(config: &Config, username: &str) -> Result<()> {
+pub async fn login(config: &Config, client: &Client, username: &str) -> Result<()> {
     ensure!(
         !username.is_empty() && !username.contains([':', '\0', '\r', '\n']),
         "invalid username"
     );
-    let mut command = runtime(config).await?;
+    let mut command = runtime(config, client).await?;
     let password = rpassword::prompt_password("Apple ID password: ")?;
     ensure!(
         !password.is_empty() && !password.contains(['\0', '\r', '\n']),
@@ -171,20 +188,27 @@ pub async fn login(config: &Config, username: &str) -> Result<()> {
     Ok(())
 }
 
-async fn run_command(config: &Config) -> Result<(Command, u16)> {
-    let port = local_port(config)?;
-    let mut command = runtime(config).await?;
-    let port_flag = if is_qemu(command.get_program().as_ref()) {
-        "--host-port"
-    } else {
-        "--port"
-    };
-    command.args(["--host", "127.0.0.1", port_flag, &port.to_string()]);
-    Ok((command, port))
+async fn run_command(
+    config: &Config,
+    client: &Client,
+    port: NonZeroU16,
+    allow_qemu: bool,
+) -> Result<Command> {
+    let mut command = runtime(config, client).await?;
+    let qemu = Path::new(command.get_program())
+        .file_stem()
+        .is_some_and(|name| name == "wrapper-lite-qemu");
+    ensure!(
+        allow_qemu || !qemu,
+        "start wrapper-lite-qemu with `amdl wrapper run` and leave wrapper_runtime unset"
+    );
+    let flag = if qemu { "--host-port" } else { "--port" };
+    command.args(["--host", "127.0.0.1", flag, &port.to_string()]);
+    Ok(command)
 }
 
-pub async fn run(config: &Config) -> Result<()> {
-    let (mut command, _) = run_command(config).await?;
+pub async fn run(config: &Config, base: &Url, client: &Client) -> Result<()> {
+    let mut command = run_command(config, client, local_port(base)?, true).await?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -198,13 +222,7 @@ pub async fn run(config: &Config) -> Result<()> {
     }
 }
 
-fn is_qemu(path: &Path) -> bool {
-    path.file_stem()
-        .is_some_and(|name| name == "wrapper-lite-qemu")
-}
-
-fn local_port(config: &Config) -> Result<u16> {
-    let url = Url::parse(&config.wrapper)?;
+fn local_port(url: &Url) -> Result<NonZeroU16> {
     ensure!(
         url.scheme() == "http"
             && url.host_str() == Some("127.0.0.1")
@@ -215,89 +233,106 @@ fn local_port(config: &Config) -> Result<u16> {
             && url.password().is_none(),
         "a local wrapper requires a plain http://127.0.0.1:<port> URL"
     );
-    let port = url
-        .port_or_known_default()
-        .context("missing wrapper port")?;
-    ensure!(port != 0, "invalid wrapper port");
-    Ok(port)
+    url.port_or_known_default()
+        .and_then(NonZeroU16::new)
+        .context("invalid wrapper port")
 }
 
-pub struct Managed(GroupChild);
+pub struct Managed(Option<GroupChild>);
 
 impl Managed {
-    pub async fn start(config: &Config) -> Result<Option<Self>> {
+    pub async fn start(config: &Config, base: &Result<Url>, client: &Client) -> Result<Self> {
         if config.wrapper_runtime.is_none() {
-            return Ok(None);
+            return Ok(Self(None));
         }
-        let (mut command, port) = run_command(config).await?;
-        ensure!(
-            !is_qemu(command.get_program().as_ref()),
-            "start wrapper-lite-qemu with `amdl wrapper run` and leave wrapper_runtime unset"
-        );
+        let base = base.as_ref().map_err(|error| anyhow!("{error:#}"))?;
+        let port = local_port(base)?;
+        let mut command = run_command(config, client, port, false).await?;
         command.stdout(Stdio::null());
-        Self::launch(config, command, port).await.map(Some)
+        Self::launch(base, client, command, port).await
     }
 
-    pub async fn interactive(config: &Config) -> Result<Option<Self>> {
-        local_port(config)?;
-        if status(config).await?.is_some() {
+    pub async fn interactive(config: &Config, base: &Url, client: &Client) -> Result<Self> {
+        let port = local_port(base)?;
+        if status(base, client).await?.is_some() {
             eprintln!("Using the running wrapper.");
-            return Ok(None);
+            return Ok(Self(None));
         }
-        let (command, port) = run_command(config).await?;
-        Self::launch(config, command, port).await.map(Some)
+        let command = run_command(config, client, port, true).await?;
+        Self::launch(base, client, command, port).await
     }
 
-    async fn launch(config: &Config, mut command: Command, port: u16) -> Result<Self> {
-        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    async fn launch(
+        base: &Url,
+        client: &Client,
+        mut command: Command,
+        port: NonZeroU16,
+    ) -> Result<Self> {
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port.get());
         drop(std::net::TcpListener::bind(addr).context("managed wrapper port is unavailable")?);
         let child = command
             .stdin(Stdio::null())
             .group_spawn()
             .context("cannot start wrapper runtime")?;
-        let mut managed = Self(child);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Some(exit) = managed.0.try_wait()? {
-                bail!("wrapper runtime exited before startup ({exit})");
+        let mut managed = Self(Some(child));
+        let child = managed.0.as_mut().unwrap();
+        timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(exit) = child.try_wait()? {
+                    bail!("wrapper runtime exited before startup ({exit})");
+                }
+                let probe = timeout(Duration::from_secs(2), status(base, client)).await;
+                if matches!(probe, Ok(Ok(Some(_)))) && child.try_wait()?.is_none() {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(200)).await;
             }
-            if matches!(status(config).await, Ok(Some(_))) && managed.0.try_wait()?.is_none() {
-                return Ok(managed);
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "wrapper runtime startup timed out"
-            );
-            ntex::time::sleep(Duration::from_millis(200)).await;
-        }
+        })
+        .await
+        .map_err(|_| anyhow!("wrapper runtime startup timed out"))??;
+        Ok(managed)
     }
 
     pub async fn wait_for_exit(&mut self) -> Result<()> {
+        let Some(child) = &mut self.0 else {
+            return std::future::pending().await;
+        };
         loop {
-            if let Some(exit) = self.0.try_wait()? {
+            if let Some(exit) = child.try_wait()? {
                 bail!("wrapper runtime exited ({exit})");
             }
-            ntex::time::sleep(Duration::from_millis(200)).await;
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    pub async fn close(mut self) {
+        #[cfg(unix)]
+        {
+            use command_group::{Signal, UnixChildExt};
+            if let Some(child) = &mut self.0
+                && child.signal(Signal::SIGTERM).is_ok()
+            {
+                for _ in 0..20 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        self.0 = None;
+                        return;
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+        let reap = Self(self.0.take());
+        if reap.0.is_some() {
+            let _ = spawn_blocking(move || drop(reap)).await;
         }
     }
 }
 
 impl Drop for Managed {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use command_group::{Signal, UnixChildExt};
-            if self.0.signal(Signal::SIGTERM).is_ok() {
-                let deadline = Instant::now() + Duration::from_millis(500);
-                while Instant::now() < deadline {
-                    if matches!(self.0.try_wait(), Ok(Some(_))) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }

@@ -9,11 +9,11 @@ anyhow = "1"
 base64 = "0"
 clap = { version = "4", features = ["derive"] }
 command-group = "5"
-futures-lite = "2"
 futures-util = { version = "0", default-features = false, features = ["alloc"] }
 hex = "0"
+indexmap = "2"
 m3u8-rs = "6"
-ntex = { version = "4", default-features = false, features = ["neon-polling", "rustls"] }
+ntex = { version = "4", default-features = false, features = ["rustls"] }
 rpassword = "7"
 rustls = { version = "0", default-features = false, features = ["ring"] }
 scraper = { version = "0", default-features = false }

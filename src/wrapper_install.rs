@@ -1,18 +1,19 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use futures_lite::future::race;
 use futures_util::{StreamExt, stream};
 use ntex::{
     client::{Client, ClientResponse},
     http::header,
-    rt::signals::{Signal, signal},
+    rt::spawn_blocking,
     time::timeout,
+    util::select,
 };
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     cell::Cell,
     env, fs,
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
     num::NonZeroUsize,
     ops::Range,
     path::{Path, PathBuf},
@@ -37,7 +38,6 @@ struct Package {
 }
 
 fn package() -> Result<Package> {
-    // AMDL-Web/wrapper build-lite run 41657138092, commit 8885e67.
     let (platform, size, sha256) = match (env::consts::OS, env::consts::ARCH) {
         ("macos", "aarch64") => (
             "macos-aarch64",
@@ -68,26 +68,30 @@ fn package() -> Result<Package> {
     })
 }
 
-fn launcher_in(root: &Path) -> PathBuf {
-    let legacy = root.join(LAUNCHER);
-    if legacy.is_file() {
-        legacy
-    } else {
-        root.join("runtime").join(LAUNCHER)
-    }
+fn launcher_in(root: &Path) -> Option<PathBuf> {
+    [root.join(LAUNCHER), root.join("runtime").join(LAUNCHER)]
+        .into_iter()
+        .find(|path| path.is_file())
 }
 
-pub async fn install(archive: Option<&Path>, concurrency: NonZeroUsize) -> Result<PathBuf> {
+pub async fn install(
+    archive: Option<&Path>,
+    concurrency: NonZeroUsize,
+    client: &Client,
+) -> Result<PathBuf> {
     let local = Path::new(WRAPPER_DIR);
-    let launcher = launcher_in(local);
-    if launcher.is_file() {
+    if let Some(launcher) = launcher_in(local) {
         return Ok(launcher);
     }
-    let root = env::home_dir().map_or_else(|| local.to_path_buf(), |home| home.join(local));
-    let launcher = launcher_in(&root);
-    if launcher.is_file() {
-        return Ok(launcher);
-    }
+    let root = if let Some(home) = env::home_dir() {
+        let root = home.join(local);
+        if let Some(launcher) = launcher_in(&root) {
+            return Ok(launcher);
+        }
+        root
+    } else {
+        local.to_path_buf()
+    };
     let destination = root.join("runtime");
     if destination.exists() {
         validate_layout(&destination).context("existing runtime directory is incomplete")?;
@@ -100,27 +104,28 @@ pub async fn install(archive: Option<&Path>, concurrency: NonZeroUsize) -> Resul
     let package = package()?;
     fs::create_dir_all(&root)?;
     let staging = tempfile::tempdir_in(&root)?;
-    let downloaded = staging.path().join("package.zip");
     let archive = match archive {
-        Some(path) => path,
+        Some(path) => path.to_owned(),
         None => {
-            race(download(&package, &downloaded, concurrency), async {
-                while let Ok(signals) = signal().await {
-                    if signals.iter().any(|sig| matches!(sig, Signal::Int | Signal::Term)) {
-                        bail!("wrapper download interrupted");
-                    }
-                }
-                bail!("wrapper download signal handler stopped");
-            }).await.context(
+            let path = staging.path().join("package.zip");
+            select(async {
+                crate::shutdown_signal().await?;
+                bail!("wrapper download interrupted")
+            }, download(client, &package, &path, concurrency)).await.into_inner().context(
                 "wrapper download failed; use `amdl wrapper install --archive <zip>` to install a local copy"
             )?;
-            &downloaded
+            path
         }
     };
-    unpack(archive, &package, staging.path(), &destination)
+    spawn_blocking(move || unpack(&archive, &package, staging.path(), &destination)).await?
 }
 
-async fn download(package: &Package, path: &Path, concurrency: NonZeroUsize) -> Result<()> {
+async fn download(
+    client: &Client,
+    package: &Package,
+    path: &Path,
+    concurrency: NonZeroUsize,
+) -> Result<()> {
     let url = Url::parse(&format!(
         "{WRAPPER_RELEASE}/wrapper-lite-qemu-{}.zip",
         package.platform
@@ -131,7 +136,7 @@ async fn download(package: &Package, path: &Path, concurrency: NonZeroUsize) -> 
         env::consts::OS,
         env::consts::ARCH,
     );
-    let response = Client::new()
+    let response = client
         .get(url.as_str())
         .timeout(DOWNLOAD_IDLE)
         .send()
@@ -143,9 +148,20 @@ async fn download(package: &Package, path: &Path, concurrency: NonZeroUsize) -> 
         "wrapper archive lookup returned HTTP {}",
         response.status()
     );
-    let archive_url = redirect(&url, &response)?;
+    let archive_url = Cow::Owned(redirect(&url, &response)?);
     drop(response);
-    download_parts(archive_url, package.size, path, concurrency).await
+    let parts = concurrency
+        .get()
+        .min(package.size.div_ceil(1 << 20) as usize)
+        .min(64);
+    download_parts(
+        client,
+        &archive_url,
+        package.size,
+        path,
+        NonZeroUsize::new(parts).context("wrapper archive is empty")?,
+    )
+    .await
 }
 
 fn redirect(url: &Url, response: &ClientResponse) -> Result<Url> {
@@ -162,24 +178,36 @@ fn redirect(url: &Url, response: &ClientResponse) -> Result<Url> {
     Ok(next)
 }
 
-async fn download_parts(url: Url, size: u64, path: &Path, concurrency: NonZeroUsize) -> Result<()> {
+async fn download_parts(
+    client: &Client,
+    url: &Url,
+    size: u64,
+    path: &Path,
+    concurrency: NonZeroUsize,
+) -> Result<()> {
     ensure!(size > 0, "wrapper archive is empty");
-    File::create(path)?;
+    File::create(path)?.set_len(size)?;
     let parts = size.min(concurrency.get() as u64);
     let part_size = size / parts;
     let remainder = size % parts;
     let progress = Cell::new((0, Instant::now()));
     let mut pending = stream::iter(0..parts)
         .map(|index| {
-            let url = url.clone();
             let progress = &progress;
             async move {
                 let start = index * part_size + index.min(remainder);
                 let end = start + part_size + u64::from(index < remainder);
-                // Each writer needs its own file offset.
                 let mut file = OpenOptions::new().write(true).open(path)?;
                 file.seek(SeekFrom::Start(start))?;
-                download_range(url, size, start..end, file, progress).await
+                download_range(
+                    client,
+                    url,
+                    size,
+                    start..end,
+                    BufWriter::with_capacity(64 << 10, file),
+                    progress,
+                )
+                .await
             }
         })
         .buffer_unordered(parts as usize);
@@ -190,13 +218,14 @@ async fn download_parts(url: Url, size: u64, path: &Path, concurrency: NonZeroUs
 }
 
 async fn download_range(
-    mut url: Url,
+    client: &Client,
+    url: &Url,
     size: u64,
     range: Range<u64>,
-    mut file: File,
+    mut file: impl Write,
     progress: &Cell<(u64, Instant)>,
 ) -> Result<()> {
-    let client = Client::new();
+    let mut url = Cow::Borrowed(url);
     let start = range.start;
     let end = range.end - 1;
     let length = range.end - start;
@@ -218,7 +247,7 @@ async fn download_range(
             })?;
         let status = response.status();
         if status.is_redirection() {
-            url = redirect(&url, &response)?;
+            url = Cow::Owned(redirect(&url, &response)?);
             continue;
         }
         ensure!(
@@ -263,6 +292,7 @@ async fn download_range(
             bytes == length,
             "incomplete wrapper archive range {start}-{end} ({bytes} bytes)"
         );
+        file.flush()?;
         return Ok(());
     }
     bail!("too many wrapper download redirects")
@@ -294,7 +324,7 @@ fn unpack(
     staging: &Path,
     destination: &Path,
 ) -> Result<PathBuf> {
-    let mut file = BufReader::new(File::open(archive)?);
+    let mut file = BufReader::with_capacity(128 << 10, File::open(archive)?);
     let mut sha256 = Sha256::new();
     loop {
         let bytes = file.fill_buf()?;
@@ -375,7 +405,8 @@ mod tests {
         timeout(
             Duration::from_secs(5),
             download_parts(
-                Url::parse(&server.url("/"))?,
+                &Client::new(),
+                &Url::parse(&server.url("/"))?,
                 7,
                 &path,
                 NonZeroUsize::new(3).unwrap(),

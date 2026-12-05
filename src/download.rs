@@ -1,23 +1,38 @@
 use crate::{config::Config, fairplay, fairplay_mp4, flac, wrapper};
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::ValueEnum;
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, future::try_join, stream};
+use indexmap::IndexSet;
 use m3u8_rs::{ByteRange, MediaPlaylist, parse_master_playlist_res, parse_media_playlist_res};
-use ntex::{client::Client, http::header, rt::Arbiter, util::Bytes};
+use ntex::{
+    client::{Client, ClientResponse},
+    http::header,
+    rt::spawn_blocking,
+    time::timeout,
+    util::{Bytes, BytesMut},
+};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
-    io::{BufWriter, Write},
-    num::NonZeroUsize,
-    ops::Range,
-    path::PathBuf,
+    io::{self, Seek, SeekFrom, Write},
+    num::{NonZeroU64, NonZeroUsize},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
+use tempfile::NamedTempFile;
 use url::Url;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum)]
+const IO_BUFFER: usize = 64 << 10;
+const MEDIA_IDLE: Duration = Duration::from_secs(30);
+const MAX_MERGED_RANGE: u64 = 4 << 20;
+
+static FLAC_ENCODER: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Default, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Codec {
     #[default]
@@ -35,7 +50,7 @@ pub struct Download {
 
 pub enum Source {
     Song(Box<str>),
-    Album { storefront: Box<str>, id: Box<str> },
+    Album { storefront: [u8; 2], id: Box<str> },
 }
 
 fn valid_id(id: &str) -> bool {
@@ -56,11 +71,14 @@ fn source_url(url: &Url) -> Result<Source> {
         "expected an Apple Music URL"
     );
     let mut parts = url.path().trim_matches('/').split('/');
-    let storefront = parts.next().context("missing storefront")?;
-    ensure!(
-        storefront.len() == 2 && storefront.bytes().all(|c| c.is_ascii_alphabetic()),
-        "invalid storefront"
-    );
+    let storefront: [u8; 2] = parts
+        .next()
+        .context("missing storefront")?
+        .as_bytes()
+        .try_into()
+        .ok()
+        .filter(|value: &[u8; 2]| value.iter().all(u8::is_ascii_alphabetic))
+        .context("invalid storefront")?;
     let kind = parts.next().context("expected a song or album link")?;
     let id = parts.next_back().context("missing Apple Music ID")?;
     ensure!(valid_id(id), "invalid Apple Music ID");
@@ -72,7 +90,7 @@ fn source_url(url: &Url) -> Result<Source> {
                 return Ok(Source::Song(track.into()));
             }
             Ok(Source::Album {
-                storefront: storefront.to_ascii_lowercase().into_boxed_str(),
+                storefront: storefront.map(|byte| byte.to_ascii_lowercase()),
                 id: id.into(),
             })
         }
@@ -81,16 +99,19 @@ fn source_url(url: &Url) -> Result<Source> {
 }
 
 fn album_track_ids(body: &str, page: &Url, storefront: &str, album: &str) -> Result<Vec<Box<str>>> {
+    static METADATA: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("meta[property][content]").expect("valid meta selector"));
     let html = Html::parse_document(body);
-    let metadata = Selector::parse(r#"head meta[property][content]"#).expect("valid meta selector");
-    let mut seen = HashSet::new();
-    let mut ids = Vec::new();
+    let head = html
+        .root_element()
+        .child_elements()
+        .find(|element| element.value().name() == "head")
+        .context("Apple Music album has no head")?;
+    let mut ids = IndexSet::new();
     let mut track_count = None;
-    for meta in html.select(&metadata) {
+    for meta in head.select(&METADATA) {
         let tag = meta.value();
-        let Some(content) = tag.attr("content") else {
-            continue;
-        };
+        let content = tag.attr("content").expect("selector requires content");
         match tag.attr("property") {
             Some("music:song_count") => {
                 track_count = content.parse::<usize>().ok();
@@ -111,10 +132,8 @@ fn album_track_ids(body: &str, page: &Url, storefront: &str, album: &str) -> Res
             Some("album") if parts.next_back() == Some(album) => {}
             _ => continue,
         }
-        if let Ok(Source::Song(id)) = source_url(&url)
-            && seen.insert(id.clone())
-        {
-            ids.push(id);
+        if let Ok(Source::Song(id)) = source_url(&url) {
+            ids.insert(id);
         }
     }
     ensure!(
@@ -128,7 +147,7 @@ fn album_track_ids(body: &str, page: &Url, storefront: &str, album: &str) -> Res
             ids.len()
         );
     }
-    Ok(ids)
+    Ok(ids.into_iter().collect())
 }
 
 async fn album_tracks(client: &Client, storefront: &str, id: &str) -> Result<Vec<Box<str>>> {
@@ -151,7 +170,7 @@ async fn album_tracks(client: &Client, storefront: &str, id: &str) -> Result<Vec
             url = url.join(location.to_str()?)?;
             ensure!(
                 matches!(source_url(&url)?, Source::Album { storefront: region, id: album }
-                    if region.as_ref() == storefront && album.as_ref() == id),
+                    if region == storefront.as_bytes() && album.as_ref() == id),
                 "Apple Music redirected to a different album or storefront"
             );
             continue;
@@ -182,75 +201,89 @@ pub enum Output {
 
 pub async fn run(
     config: &Config,
-    worker: &Arbiter,
+    client: &Client,
+    base: &Url,
     source: Source,
     codec: Codec,
 ) -> Result<Output> {
-    let client = Client::new();
+    let encode = (matches!(codec, Codec::Alac) && config.to_flac)
+        .then_some((config.ffmpeg.as_path(), config.flac_compression_level));
     match source {
         Source::Song(id) => {
-            let staged = fetch_track(config, &client, &id, codec).await?;
-            let path = finish_track(config, &client, worker, &id, staged).await?;
+            let path = output_path(&config.downloads_dir, &id, codec, encode.is_some());
+            ensure!(
+                !path.try_exists()?,
+                "output already exists: {}",
+                path.display()
+            );
+            create_output_dir(config.downloads_dir.clone()).await?;
+            let staged =
+                fetch_track(config, client, base, &id, codec, &config.downloads_dir).await?;
+            finish_track(client, base, &id, staged, &path, encode).await?;
             Ok(Output::Song { path })
         }
         Source::Album { storefront, id } => {
-            let tracks = album_tracks(&client, &storefront, &id).await?;
-            let mut config = config.clone();
-            config.downloads_dir.push(id.as_ref());
+            let tracks = album_tracks(client, std::str::from_utf8(&storefront)?, &id).await?;
+            let folder = config.downloads_dir.join(id.as_ref());
             let paths: Vec<_> = tracks
                 .iter()
-                .map(|track| output_path(&config, track, codec))
+                .map(|track| output_path(&folder, track, codec, encode.is_some()))
                 .collect();
-            let mut pending = tracks
-                .iter()
-                .zip(&paths)
-                .enumerate()
-                .filter(|(_, (_, path))| !path.is_file())
-                .map(|(index, (track, _))| (index, track.as_ref()));
-            let track_context = |(index, track): (usize, &str)| {
-                format!("album {id}, track {}/{} ({track})", index + 1, tracks.len())
+            let pending = |(index, path): (usize, &PathBuf)| match path.metadata() {
+                Ok(meta) if meta.is_file() => None,
+                Ok(_) => Some(Err(anyhow!("output already exists: {}", path.display()))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Ok(index)),
+                Err(error) => Some(Err(error.into())),
             };
-            let fetch = async |job: (usize, &str)| {
-                fetch_track(&config, &client, job.1, codec)
+            let mut jobs = paths.iter().enumerate().filter_map(pending);
+            let context = |index: usize| {
+                format!(
+                    "album {id}, track {}/{} ({})",
+                    index + 1,
+                    paths.len(),
+                    tracks[index]
+                )
+            };
+            let fetch = async |job: Result<usize>| {
+                let index = job?;
+                let staged = fetch_track(config, client, base, &tracks[index], codec, &folder)
                     .await
-                    .with_context(|| track_context(job))
+                    .with_context(|| context(index))?;
+                Ok::<_, anyhow::Error>((index, staged))
             };
-            let finish = async |job: (usize, &str), staged| {
-                finish_track(&config, &client, worker, job.1, staged)
+            let finish = async |(index, staged): (usize, StagedTrack)| {
+                finish_track(client, base, &tracks[index], staged, &paths[index], encode)
                     .await
-                    .with_context(|| track_context(job))
+                    .with_context(|| context(index))
             };
-            if let Some(mut job) = pending.next() {
-                let mut staged = fetch(job).await?;
-                for next in pending {
-                    // A failed download must still let the preceding track finish.
-                    let (_, fetched) = futures_lite::future::try_zip(finish(job, staged), async {
-                        Ok(fetch(next).await)
-                    })
-                    .await?;
+            if let Some(first) = jobs.next() {
+                let first = first?;
+                create_output_dir(folder.clone()).await?;
+                let mut staged = fetch(Ok(first)).await?;
+                for next in jobs {
+                    let (_, fetched) =
+                        try_join(finish(staged), async { Ok(fetch(next).await) }).await?;
                     staged = fetched?;
-                    job = next;
                 }
-                finish(job, staged).await?;
+                finish(staged).await?;
             }
             Ok(Output::Album { paths })
         }
     }
 }
 
-fn output_path(config: &Config, id: &str, codec: Codec) -> PathBuf {
-    let ext = if matches!(codec, Codec::Alac) && config.to_flac {
-        "flac"
-    } else {
-        "m4a"
+async fn create_output_dir(folder: PathBuf) -> Result<()> {
+    spawn_blocking(move || fs::create_dir_all(folder)).await??;
+    Ok(())
+}
+
+fn output_path(folder: &Path, id: &str, codec: Codec, flac: bool) -> PathBuf {
+    let suffix = match (codec, flac) {
+        (Codec::Alac, true) => "alac.flac",
+        (Codec::Alac, false) => "alac.m4a",
+        (Codec::Aac, _) => "aac.m4a",
     };
-    let codec_name = match codec {
-        Codec::Alac => "alac",
-        Codec::Aac => "aac",
-    };
-    config
-        .downloads_dir
-        .join(format!("{id}-{codec_name}.{ext}"))
+    folder.join(format!("{id}-{suffix}"))
 }
 
 async fn playlist(client: &Client, url: &Url) -> Result<Bytes> {
@@ -271,8 +304,7 @@ async fn playlist(client: &Client, url: &Url) -> Result<Bytes> {
         .map_err(|e| anyhow!("{e}"))
 }
 
-fn media_url(base: &Url, relative: &str) -> Result<Url> {
-    let url = base.join(relative)?;
+fn media_url(url: Url) -> Result<Url> {
     ensure!(
         matches!(url.scheme(), "http" | "https")
             && url.username().is_empty()
@@ -282,55 +314,67 @@ fn media_url(base: &Url, relative: &str) -> Result<Url> {
     Ok(url)
 }
 
+type ByteSpan = (u64, NonZeroU64);
+
 struct MediaPart {
-    url: Url,
-    range: Option<Range<u64>>,
+    url: Rc<str>,
+    range: Option<ByteSpan>,
 }
 
 impl MediaPart {
-    fn new(url: Url, range: Option<&ByteRange>, previous: Option<&Self>) -> Result<Self> {
-        let range = if let Some(range) = range {
-            let start = range
-                .offset
-                .or_else(|| {
-                    previous
-                        .filter(|part| part.url == url)
-                        .and_then(|part| part.range.as_ref())
-                        .map(|range| range.end)
-                })
-                .context("missing byte range offset")?;
-            let end = start
-                .checked_add(range.length)
-                .context("byte range overflow")?;
-            ensure!(end > start, "empty byte range");
-            Some(start..end)
-        } else {
-            None
-        };
+    fn new(url: Rc<str>, range: Option<&ByteRange>, previous: Option<&Self>) -> Result<Self> {
+        let range = range
+            .map(|range| {
+                let start = range
+                    .offset
+                    .or_else(|| {
+                        let (start, len) = previous.filter(|part| part.url == url)?.range?;
+                        start.checked_add(len.get())
+                    })
+                    .context("missing byte range offset")?;
+                let len = NonZeroU64::new(range.length).context("empty byte range")?;
+                start
+                    .checked_add(len.get())
+                    .context("byte range overflow")?;
+                Ok::<_, anyhow::Error>((start, len))
+            })
+            .transpose()?;
         Ok(Self { url, range })
     }
 
-    async fn download(self, client: &Client) -> Result<Vec<Bytes>> {
-        let mut request = client.get(self.url.as_str());
-        if let Some(range) = &self.range {
+    fn merge(&mut self, next: &Self) -> bool {
+        if let (Some((start, len)), Some((next_start, next_len))) = (self.range, next.range)
+            && self.url == next.url
+            && start + len.get() == next_start
+            && let Some(total) = len.checked_add(next_len.get())
+            && total.get() <= MAX_MERGED_RANGE
+        {
+            self.range = Some((start, total));
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn request(&self, client: &Client) -> Result<ClientResponse> {
+        let mut request = client.get(self.url.as_ref()).timeout(MEDIA_IDLE);
+        if let Some((start, len)) = self.range {
             request = request.header(
                 header::RANGE,
-                format!("bytes={}-{}", range.start, range.end - 1),
+                format!("bytes={start}-{}", start + len.get() - 1),
             );
         }
         let response = request.send().await.map_err(|e| anyhow!("{e}"))?;
-        if let Some(range) = &self.range {
+        if let Some((start, len)) = self.range {
             ensure!(
                 response.status().as_u16() == 206,
                 "media server ignored range"
             );
-            let prefix = format!("bytes {}-{}/", range.start, range.end - 1);
+            let prefix = format!("bytes {start}-{}/", start + len.get() - 1);
             ensure!(
                 response
-                    .headers()
-                    .get(header::CONTENT_RANGE)
-                    .and_then(|s| s.to_str().ok())
-                    .is_some_and(|s| s.starts_with(&prefix)),
+                    .header(header::CONTENT_RANGE)
+                    .is_some_and(|value| value.as_bytes().starts_with(prefix.as_bytes())),
                 "incorrect Content-Range"
             );
         } else {
@@ -340,75 +384,160 @@ impl MediaPart {
                 response.status()
             );
         }
-        let expected = self.range.map(|range| range.end - range.start);
-        let mut payload = response.take_payload();
-        let mut bytes = 0u64;
-        let mut chunks = Vec::new();
-        while let Some(chunk) = payload.next().await {
-            let chunk = chunk.map_err(|e| anyhow!("{e}"))?;
-            bytes += chunk.len() as u64;
-            ensure!(
-                expected.is_none_or(|size| bytes <= size),
-                "media segment exceeds byte range"
-            );
-            chunks.push(chunk);
-        }
-        ensure!(
-            bytes > 0 && expected.is_none_or(|size| bytes == size),
-            "incomplete media segment"
-        );
-        Ok(chunks)
+        Ok(response)
     }
+}
+
+type MediaFile = Arc<Mutex<(NamedTempFile, u64)>>;
+
+async fn write_media(file: &MediaFile, offset: u64, mut block: BytesMut) -> Result<BytesMut> {
+    let file = file.clone();
+    spawn_blocking(move || {
+        let (file, position) = &mut *file.lock().map_err(|_| anyhow!("media writer failed"))?;
+        if *position != offset {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        file.write_all(&block)?;
+        *position = offset + block.len() as u64;
+        block.clear();
+        Ok(block)
+    })
+    .await?
+}
+
+async fn transfer_part(
+    response: ClientResponse,
+    expected: Option<NonZeroU64>,
+    offset: u64,
+    file: &MediaFile,
+) -> Result<u64> {
+    let mut payload = response.take_payload();
+    let mut block = BytesMut::with_capacity(IO_BUFFER);
+    let mut position = offset;
+    let mut bytes = 0u64;
+    while let Some(chunk) = timeout(MEDIA_IDLE, payload.next())
+        .await
+        .map_err(|_| anyhow!("media download stalled"))?
+    {
+        let chunk = chunk.map_err(|e| anyhow!("{e}"))?;
+        bytes = bytes
+            .checked_add(chunk.len() as u64)
+            .context("media length overflow")?;
+        offset
+            .checked_add(bytes)
+            .context("media position overflow")?;
+        ensure!(
+            expected.is_none_or(|size| bytes <= size.get()),
+            "media segment exceeds byte range"
+        );
+        let mut input = chunk.as_ref();
+        while !input.is_empty() {
+            let (head, tail) = input.split_at(input.len().min(IO_BUFFER - block.len()));
+            block.extend_from_slice(head);
+            input = tail;
+            if block.len() == IO_BUFFER {
+                block = write_media(file, position, block).await?;
+                position += IO_BUFFER as u64;
+            }
+        }
+    }
+    ensure!(
+        bytes > 0 && expected.is_none_or(|size| bytes == size.get()),
+        "incomplete media segment"
+    );
+    if !block.is_empty() {
+        write_media(file, position, block).await?;
+    }
+    Ok(bytes)
+}
+
+fn media_parts(media: &Url, list: &MediaPlaylist) -> Result<Vec<MediaPart>> {
+    let init = list
+        .segments
+        .first()
+        .and_then(|segment| segment.map.as_ref())
+        .context("expected fragmented MP4 audio")?;
+    let range = init.byte_range.as_ref().map(|range| ByteRange {
+        length: range.length,
+        offset: Some(range.offset.unwrap_or(0)),
+    });
+    let mut parts = Vec::new();
+    let mut previous_uri = "";
+    let mut url: Rc<str> = Rc::from("");
+    let mut push = |uri, range: Option<&ByteRange>| -> Result<()> {
+        if uri != previous_uri || parts.is_empty() {
+            url = Rc::from(media_url(media.join(uri)?)?.as_str());
+            previous_uri = uri;
+        }
+        let part = MediaPart::new(url.clone(), range, parts.last())?;
+        if !parts
+            .last_mut()
+            .is_some_and(|previous| previous.merge(&part))
+        {
+            parts.push(part);
+        }
+        Ok(())
+    };
+    push(init.uri.as_str(), range.as_ref())?;
+    for segment in &list.segments {
+        ensure!(
+            segment.map.as_ref().is_none_or(|map| map == init),
+            "multiple MP4 initialization sections"
+        );
+        push(segment.uri.as_str(), segment.byte_range.as_ref())?;
+    }
+    Ok(parts)
 }
 
 async fn download_media(
     client: &Client,
     media: &Url,
     list: &MediaPlaylist,
-    file: &mut impl Write,
+    file: NamedTempFile,
     concurrency: NonZeroUsize,
-) -> Result<()> {
-    let mut parts = Vec::with_capacity(list.segments.len() + 1);
-    let mut init = None;
-    for segment in &list.segments {
-        if let Some(map) = &segment.map {
-            if init.is_none() {
-                let range = map.byte_range.as_ref().map(|range| ByteRange {
-                    length: range.length,
-                    offset: Some(range.offset.unwrap_or(0)),
-                });
-                parts.push(MediaPart::new(
-                    media_url(media, &map.uri)?,
-                    range.as_ref(),
-                    parts.last(),
-                )?);
-                init = Some(map);
-            } else {
-                ensure!(init == Some(map), "multiple MP4 initialization sections");
+) -> Result<NamedTempFile> {
+    let parts = media_parts(media, list)?;
+    let file = Arc::new(Mutex::new((file, 0)));
+    let mut offset = 0u64;
+    for group in parts.chunk_by(|a, b| a.range.is_some() == b.range.is_some()) {
+        if group[0].range.is_none() {
+            let mut responses = stream::iter(group)
+                .map(|part| part.request(client))
+                .buffered(concurrency.get());
+            while let Some(response) = responses.next().await {
+                offset += transfer_part(response?, None, offset, &file).await?;
+            }
+        } else {
+            let mut pending = stream::iter(group)
+                .map(|part| {
+                    let file = &file;
+                    let start = offset;
+                    let expected = part.range.unwrap().1;
+                    let end = start.checked_add(expected.get());
+                    offset = end.unwrap_or(start);
+                    async move {
+                        end.context("media length overflow")?;
+                        transfer_part(part.request(client).await?, Some(expected), start, file)
+                            .await
+                    }
+                })
+                .buffer_unordered(concurrency.get());
+            while let Some(result) = pending.next().await {
+                result?;
             }
         }
-        parts.push(MediaPart::new(
-            media_url(media, &segment.uri)?,
-            segment.byte_range.as_ref(),
-            parts.last(),
-        )?);
     }
-    let mut pending = stream::iter(parts)
-        .map(|part| part.download(client))
-        .buffered(concurrency.get());
-    while let Some(result) = pending.next().await {
-        for chunk in result? {
-            file.write_all(&chunk)?;
-        }
-    }
-    Ok(())
+    let (file, _) = Arc::into_inner(file)
+        .context("media writer still running")?
+        .into_inner()
+        .map_err(|_| anyhow!("media writer failed"))?;
+    Ok(file)
 }
 
 fn fairplay_keys(body: &[u8]) -> Result<Vec<&str>> {
     let text = std::str::from_utf8(body).context("invalid HLS playlist encoding")?;
-    let mut uris = vec![fairplay::PREFETCH_URI];
+    let mut uris = Vec::new();
     let mut encrypted = false;
-    let mut fairplay = false;
     for line in text.lines().map(str::trim) {
         let Some(attributes) = line.strip_prefix("#EXT-X-KEY:") else {
             continue;
@@ -416,7 +545,6 @@ fn fairplay_keys(body: &[u8]) -> Result<Vec<&str>> {
         let mut method = None;
         let mut uri = None;
         let mut format = None;
-        // Quoted attributes may contain commas, including Widevine data URIs.
         let mut quoted = false;
         for attribute in attributes.split(|ch| {
             if ch == '"' {
@@ -443,145 +571,124 @@ fn fairplay_keys(body: &[u8]) -> Result<Vec<&str>> {
             && format.is_none_or(|f| f == "com.apple.streamingkeydelivery")
             && let Some(uri) = uri.filter(|uri| uri.starts_with("skd://"))
         {
-            fairplay = true;
+            if uris.is_empty() {
+                uris.push(fairplay::PREFETCH_URI);
+            }
             if !uris.contains(&uri) {
                 uris.push(uri);
             }
         }
     }
-    ensure!(!encrypted || fairplay, "unsupported HLS encryption");
-    if !encrypted {
-        uris.clear();
-    }
+    ensure!(!encrypted || !uris.is_empty(), "unsupported HLS encryption");
     Ok(uris)
 }
 
 struct StagedTrack {
-    file: tempfile::NamedTempFile,
-    dest: PathBuf,
+    file: NamedTempFile,
     key_uris: Vec<Box<str>>,
-    convert: bool,
 }
 
 async fn fetch_track(
     config: &Config,
     client: &Client,
+    base: &Url,
     id: &str,
     codec: Codec,
+    folder: &Path,
 ) -> Result<StagedTrack> {
-    let manifest = wrapper::manifest(config, client, id).await?;
-    let master_url = media_url(&manifest, manifest.as_str())?;
-    let master = parse_master_playlist_res(&playlist(client, &master_url).await?)
-        .map_err(|_| anyhow!("invalid master playlist"))?;
-    let variant = master
-        .variants
-        .iter()
-        .filter(|v| {
-            let mut codecs = v
-                .codecs
-                .as_deref()
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim);
-            match codec {
-                Codec::Alac => codecs.any(|c| c == "alac"),
-                Codec::Aac => codecs.any(|c| c == "mp4a.40.2"),
-            }
-        })
-        .max_by_key(|v| v.bandwidth)
-        .context("requested codec unavailable")?;
-    let media = media_url(&master_url, &variant.uri)?;
-    let media_body = playlist(client, &media).await?;
-    let key_uris = fairplay_keys(&media_body)?
-        .into_iter()
-        .map(Box::from)
-        .collect();
-    let list =
-        parse_media_playlist_res(&media_body).map_err(|_| anyhow!("invalid media playlist"))?;
+    let master_url = media_url(wrapper::manifest(base, client, id).await?)?;
+    let media = {
+        let master = parse_master_playlist_res(&playlist(client, &master_url).await?)
+            .map_err(|_| anyhow!("invalid master playlist"))?;
+        let codec = match codec {
+            Codec::Alac => "alac",
+            Codec::Aac => "mp4a.40.2",
+        };
+        let variant = master
+            .variants
+            .iter()
+            .filter(|variant| {
+                variant
+                    .codecs
+                    .as_deref()
+                    .unwrap_or_default()
+                    .split(',')
+                    .any(|value| value.trim() == codec)
+            })
+            .max_by_key(|variant| variant.bandwidth)
+            .context("requested codec unavailable")?;
+        media_url(master_url.join(&variant.uri)?)?
+    };
+    let (list, key_uris) = {
+        let body = playlist(client, &media).await?;
+        let keys = fairplay_keys(&body)?.into_iter().map(Box::from).collect();
+        let list =
+            parse_media_playlist_res(&body).map_err(|_| anyhow!("invalid media playlist"))?;
+        (list, keys)
+    };
     ensure!(
         list.end_list && !list.segments.is_empty(),
         "expected a complete track playlist"
     );
-    ensure!(
-        list.segments[0].map.is_some(),
-        "expected fragmented MP4 audio"
-    );
-    let convert = matches!(codec, Codec::Alac) && config.to_flac;
-    fs::create_dir_all(&config.downloads_dir)?;
-    let dest = output_path(config, id, codec);
-    ensure!(!dest.exists(), "output already exists: {}", dest.display());
-    let mut staged = tempfile::NamedTempFile::new_in(&config.downloads_dir)?;
-    let mut file = BufWriter::with_capacity(64 * 1024, staged.as_file_mut());
-    download_media(
-        client,
-        &media,
-        &list,
-        &mut file,
-        config.download_concurrency,
-    )
-    .await?;
-    file.flush()?;
-    drop(file);
-    Ok(StagedTrack {
-        file: staged,
-        dest,
-        key_uris,
-        convert,
-    })
+    let folder = folder.to_owned();
+    let file = spawn_blocking(move || NamedTempFile::new_in(folder)).await??;
+    let file = download_media(client, &media, &list, file, config.download_concurrency).await?;
+    Ok(StagedTrack { file, key_uris })
 }
 
 async fn finish_track(
-    config: &Config,
     client: &Client,
-    worker: &Arbiter,
+    base: &Url,
     id: &str,
-    StagedTrack {
-        mut file,
-        dest,
-        key_uris,
-        convert,
-    }: StagedTrack,
-) -> Result<PathBuf> {
-    let mut keys = HashMap::new();
-    let plan = if key_uris.is_empty() {
+    StagedTrack { mut file, key_uris }: StagedTrack,
+    dest: &Path,
+    encode: Option<(&Path, u8)>,
+) -> Result<()> {
+    let decryption = if key_uris.is_empty() {
         None
     } else {
-        let (returned, plan) = worker
-            .handle()
-            .spawn(async move {
-                let plan =
-                    fairplay_mp4::Plan::read(file.as_file_mut()).context("parse encrypted MP4")?;
-                Ok::<_, anyhow::Error>((file, plan))
-            })
-            .await
-            .context("media worker stopped")??;
+        let (returned, plan) = spawn_blocking(move || {
+            let plan =
+                fairplay_mp4::Plan::read(file.as_file_mut()).context("parse encrypted MP4")?;
+            Ok::<_, anyhow::Error>((file, plan))
+        })
+        .await??;
         file = returned;
+        let mut keys = HashMap::new();
         for description in plan.descriptions() {
             let uri = key_uris
-                .get((description - 1) as usize)
+                .get((description.get() - 1) as usize)
                 .context("missing FairPlay URI for MP4 sample description")?;
-            keys.insert(description, wrapper::key(config, client, id, uri).await?);
+            keys.insert(description, wrapper::key(base, client, id, uri).await?);
         }
-        Some(plan)
+        Some((plan, keys))
     };
-    let encode = convert.then(|| (config.ffmpeg.clone(), config.flac_compression_level));
-    worker
-        .handle()
-        .spawn(async move {
-            if let Some(plan) = plan {
-                plan.decrypt(file.as_file_mut(), &keys)
-                    .context("decrypt FairPlay audio samples")?;
-            }
-            if let Some((ffmpeg, level)) = encode {
-                flac::encode(&ffmpeg, level, file.path(), &dest)?;
-            } else {
-                file.as_file().sync_all()?;
-                file.persist_noclobber(&dest)?;
-            }
-            Ok(dest)
+    if let Some((plan, keys)) = decryption {
+        file = spawn_blocking(move || {
+            plan.decrypt(file.as_file_mut(), &keys)
+                .context("decrypt FairPlay audio samples")?;
+            Ok::<_, anyhow::Error>(file)
         })
-        .await
-        .context("media worker stopped")?
+        .await??;
+    }
+    let dest = dest.to_owned();
+    let encode = encode.map(|(ffmpeg, level)| (ffmpeg.to_owned(), level));
+    spawn_blocking(move || {
+        if let Some((ffmpeg, level)) = encode {
+            let _encoder = FLAC_ENCODER
+                .lock()
+                .map_err(|_| anyhow!("FLAC encoder failed"))?;
+            let parent = dest
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            file = flac::encode(&ffmpeg, level, file.path(), parent)?;
+        }
+        file.as_file().sync_all()?;
+        file.persist_noclobber(dest)?;
+        Ok(())
+    })
+    .await?
 }
 
 #[cfg(test)]
@@ -600,24 +707,34 @@ mod tests {
         };
 
         let first_segment_requested = Arc::new(AtomicBool::new(false));
+        let end_requested = Arc::new(AtomicBool::new(false));
         let server = test::server(async move |_| {
             let first_segment_requested = first_segment_requested.clone();
+            let end_requested = end_requested.clone();
             App::new().service(
                 web::resource("/{file}").to(async move |request: HttpRequest| {
                     let range = request.headers().get(header::RANGE).map(|v| v.as_bytes());
                     let (content_range, bytes) = match (request.path(), range) {
-                        ("/media.mp4", Some(b"bytes=0-1")) => {
+                        ("/media.mp4", Some(b"bytes=0-6")) => {
                             while !first_segment_requested.load(Ordering::Relaxed) {
                                 sleep(Duration::from_millis(10)).await;
                             }
-                            ("bytes 0-1/7", "in")
+                            ("bytes 0-6/7", "initseg")
                         }
-                        ("/media.mp4", Some(b"bytes=2-4")) => {
+                        ("/other.mp4", Some(b"bytes=0-2")) => {
                             first_segment_requested.store(true, Ordering::Relaxed);
-                            ("bytes 2-4/7", "its")
+                            ("bytes 0-2/3", "new")
                         }
-                        ("/media.mp4", Some(b"bytes=5-6")) => ("bytes 5-6/7", "eg"),
-                        ("/tail.mp4", None) => return HttpResponse::Ok().body("tail"),
+                        ("/tail.mp4", None) => {
+                            while !end_requested.load(Ordering::Relaxed) {
+                                sleep(Duration::from_millis(10)).await;
+                            }
+                            return HttpResponse::Ok().body("tail");
+                        }
+                        ("/end.mp4", None) => {
+                            end_requested.store(true, Ordering::Relaxed);
+                            return HttpResponse::Ok().body("end");
+                        }
                         _ => return HttpResponse::BadRequest().build(),
                     };
                     HttpResponse::PartialContent()
@@ -638,25 +755,29 @@ media.mp4
 #EXT-X-BYTERANGE:2
 media.mp4
 #EXTINF:1,
+#EXT-X-BYTERANGE:3@0
+other.mp4
+#EXTINF:1,
 tail.mp4
+#EXTINF:1,
+end.mp4
 #EXT-X-ENDLIST
 "#,
         )
         .map_err(|_| anyhow!("invalid test playlist"))?;
-        let mut output = Vec::new();
-        timeout(
+        let output = timeout(
             Duration::from_secs(5),
             download_media(
                 &Client::new(),
                 &Url::parse(&server.url("/playlist.m3u8"))?,
                 &list,
-                &mut output,
+                NamedTempFile::new()?,
                 NonZeroUsize::new(2).unwrap(),
             ),
         )
         .await
         .map_err(|_| anyhow!("HLS parts did not download concurrently"))??;
-        assert_eq!(output, b"initsegtail");
+        assert_eq!(fs::read(output.path())?, b"initsegnewtailend");
         Ok(())
     }
 
@@ -688,7 +809,7 @@ tail.mp4
         ));
         assert!(matches!(
             source("https://music.apple.com/cn/album/title/12").unwrap(),
-            Source::Album { storefront, id } if storefront.as_ref() == "cn" && id.as_ref() == "12"
+            Source::Album { storefront, id } if storefront == *b"cn" && id.as_ref() == "12"
         ));
         assert!(source("https://example.org/us/song/title/12").is_err());
     }

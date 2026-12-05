@@ -6,31 +6,41 @@ mod flac;
 mod wrapper;
 mod wrapper_install;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use config::Config;
 use download::{Codec, Download};
-use futures_lite::future::race;
 use ntex::{
     SharedCfg,
+    client::{Client, ClientConfig},
+    http::StatusCode,
     rt::{
-        Arbiter,
         signals::{Signal, signal},
         spawn_blocking,
     },
-    web::{self, App, HttpResponse, HttpServer},
+    util::{Counter, Either, select},
+    web::{self, App, AppState, HttpResponse, HttpServer},
 };
-use sonic_rs::json;
+use serde::Serialize;
 use std::{
-    io::{self, IsTerminal, Write},
+    fmt::Display,
+    io::{self, IsTerminal},
+    net::SocketAddr,
+    num::NonZeroUsize,
     path::PathBuf,
+    rc::Rc,
+    sync::Arc,
 };
+use url::Url;
 
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Configuration file (defaults to ~/.config/amdl/config.toml).
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help = "Configuration file (defaults to ~/.config/amdl/config.toml)."
+    )]
     config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -38,118 +48,145 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Manage the local Apple Music runtime.
-    Wrapper {
-        #[command(subcommand)]
-        command: WrapperCommand,
-    },
-    /// Download a song or an album through the configured Apple Music wrapper.
+    #[command(subcommand, about = "Manage the local Apple Music runtime.")]
+    Wrapper(WrapperCommand),
+    #[command(about = "Download a song or an album through the configured Apple Music wrapper.")]
     Download {
         url: Box<str>,
-        #[arg(long, value_enum, default_value = "alac")]
+        #[arg(long, value_enum, default_value_t)]
         codec: Codec,
     },
-    /// Serve the download API.
+    #[command(about = "Serve the download API.")]
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
-        listen: std::net::SocketAddr,
+        listen: SocketAddr,
     },
 }
 
 #[derive(Subcommand)]
 enum WrapperCommand {
-    /// Download the local runtime or use an existing ZIP.
+    #[command(about = "Download the local runtime or use an existing ZIP.")]
     Install {
         #[arg(long)]
         archive: Option<PathBuf>,
     },
-    /// Sign in to the configured local runtime.
+    #[command(about = "Sign in to the configured local runtime.")]
     Login { username: Box<str> },
-    /// Start the local wrapper and read Apple Music links from stdin.
+    #[command(about = "Start the local wrapper and read Apple Music links from stdin.")]
     Run {
-        /// Audio format for links entered in this session.
-        #[arg(long, value_enum, default_value = "alac")]
+        #[arg(
+            long,
+            value_enum,
+            default_value_t,
+            help = "Audio format for links entered in this session."
+        )]
         codec: Codec,
-        /// Run the wrapper service in the foreground without reading links.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Run the wrapper service in the foreground without reading links."
+        )]
         no_repl: bool,
     },
-    /// Query the runtime's session status.
+    #[command(about = "Query the runtime's session status.")]
     Status,
 }
 
-#[derive(Clone)]
 struct Api {
-    config: Config,
-    worker: Arbiter,
+    config: Arc<Config>,
+    base: Arc<Result<Url>>,
+    client: Client,
+    jobs: Counter,
 }
 
-impl web::State for Api {
-    type Error = web::DefaultError;
+type ApiState = AppState<Rc<Api>>;
+
+fn api_error(code: StatusCode, error: impl Display) -> HttpResponse {
+    #[derive(Serialize)]
+    struct ErrorBody {
+        error: String,
+    }
+    HttpResponse::builder(code).json(&ErrorBody {
+        error: error.to_string(),
+    })
 }
 
-async fn wrapper_status(api: &Api, _: ()) -> HttpResponse {
-    match wrapper::status(&api.config).await {
+async fn wrapper_status(api: &ApiState, _: ()) -> HttpResponse {
+    let result = match api.base.as_ref() {
+        Ok(base) => wrapper::status(base, &api.client).await,
+        Err(error) => return api_error(StatusCode::BAD_GATEWAY, format_args!("{error:#}")),
+    };
+    match result {
         Ok(Some(status)) => HttpResponse::Ok()
             .header("Cache-Control", "no-store")
             .json(&status),
-        Ok(None) => HttpResponse::BadGateway()
-            .json(&json!({"error": "No wrapper service is listening at the configured address"})),
-        Err(e) => HttpResponse::BadGateway().json(&json!({"error": format!("{e:#}")})),
+        Ok(None) => api_error(
+            StatusCode::BAD_GATEWAY,
+            "No wrapper service is listening at the configured address",
+        ),
+        Err(error) => api_error(StatusCode::BAD_GATEWAY, format_args!("{error:#}")),
     }
 }
 
-async fn create(api: &Api, _: (), request: web::types::Json<Download>) -> HttpResponse {
+async fn create(api: &ApiState, _: (), request: web::types::Json<Download>) -> HttpResponse {
     let source = match download::source(&request.url) {
         Ok(source) => source,
-        Err(e) => return HttpResponse::BadRequest().json(&json!({"error": e.to_string()})),
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
-    match download::run(&api.config, &api.worker, source, request.codec).await {
+    let base = match api.base.as_ref() {
+        Ok(base) => base,
+        Err(error) => return api_error(StatusCode::BAD_GATEWAY, format_args!("{error:#}")),
+    };
+    let _slot = api.jobs.clone().acquire().await;
+    match download::run(&api.config, &api.client, base, source, request.codec).await {
         Ok(output) => HttpResponse::Created().json(&output),
-        Err(e) => HttpResponse::BadGateway().json(&json!({"error": format!("{e:#}")})),
+        Err(error) => api_error(StatusCode::BAD_GATEWAY, format_args!("{error:#}")),
     }
+}
+
+fn http_client(concurrency: NonZeroUsize) -> Client {
+    Client::with_config(ClientConfig::new().set_h1_connection_limit(concurrency.get()))
 }
 
 async fn download_and_print(
     config: &Config,
-    worker: &Arbiter,
+    client: &Client,
+    base: &Url,
     source: download::Source,
     codec: Codec,
 ) -> Result<()> {
-    match download::run(config, worker, source, codec).await? {
-        download::Output::Song { path } => println!("{}", path.display()),
-        download::Output::Album { paths } => {
-            for path in paths {
-                println!("{}", path.display());
-            }
-        }
+    let output = download::run(config, client, base, source, codec).await?;
+    let paths = match &output {
+        download::Output::Song { path } => std::slice::from_ref(path),
+        download::Output::Album { paths } => paths,
+    };
+    for path in paths {
+        println!("{}", path.display());
     }
     Ok(())
 }
 
-async fn read_links(config: &Config, worker: &Arbiter, codec: Codec) -> Result<()> {
+async fn read_links(config: &Config, client: &Client, base: &Url, codec: Codec) -> Result<()> {
     let show_prompt = io::stdin().is_terminal();
     if show_prompt {
         eprintln!("Enter Apple Music links separated by spaces. Type exit to quit.");
     }
+    let mut line = String::new();
     loop {
         if show_prompt {
             eprint!("amdl> ");
-            io::stderr().flush()?;
         }
-        let line = spawn_blocking(|| {
-            let mut line = String::new();
-            let len = io::stdin().read_line(&mut line)?;
-            Ok::<_, io::Error>((len != 0).then_some(line))
+        line = spawn_blocking(move || {
+            line.clear();
+            io::stdin().read_line(&mut line)?;
+            Ok::<_, io::Error>(line)
         })
         .await??;
-        let Some(line) = line else { return Ok(()) };
-        if line.trim() == "exit" {
+        if line.is_empty() || line.trim() == "exit" {
             return Ok(());
         }
         for url in line.split_whitespace() {
             let result = match download::source(url) {
-                Ok(source) => download_and_print(config, worker, source, codec).await,
+                Ok(source) => download_and_print(config, client, base, source, codec).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
@@ -159,102 +196,113 @@ async fn read_links(config: &Config, worker: &Arbiter, codec: Codec) -> Result<(
     }
 }
 
-async fn wrapper_repl(config: &Config, codec: Codec) -> Result<()> {
-    let worker = Arbiter::with_name("amdl-media".into());
-    let result = race(
-        async {
-            match wrapper::Managed::interactive(config).await? {
-                Some(mut runtime) => {
-                    race(read_links(config, &worker, codec), runtime.wait_for_exit()).await
-                }
-                None => read_links(config, &worker, codec).await,
-            }
-        },
-        async {
-            while let Ok(signals) = signal().await {
-                if signals
-                    .iter()
-                    .any(|sig| matches!(sig, Signal::Int | Signal::Term))
-                {
-                    return Ok(());
-                }
-            }
-            bail!("wrapper signal handler stopped")
-        },
+async fn shutdown_signal() -> Result<()> {
+    loop {
+        let signals = signal().await.context("signal handler stopped")?;
+        if signals
+            .iter()
+            .any(|sig| matches!(sig, Signal::Int | Signal::Term))
+        {
+            return Ok(());
+        }
+    }
+}
+
+async fn wrapper_repl(config: &Config, client: &Client, base: &Url, codec: Codec) -> Result<()> {
+    let mut runtime = match select(
+        shutdown_signal(),
+        wrapper::Managed::interactive(config, base, client),
     )
-    .await;
-    worker.stop();
+    .await
+    {
+        Either::Left(result) => return result,
+        Either::Right(runtime) => runtime?,
+    };
+    let repl = select(
+        runtime.wait_for_exit(),
+        read_links(config, client, base, codec),
+    );
+    let result = select(shutdown_signal(), async { repl.await.into_inner() })
+        .await
+        .into_inner();
+    runtime.close().await;
     result
+}
+
+async fn serve(config: Config, base: Arc<Result<Url>>, listen: SocketAddr) -> Result<()> {
+    let config = Arc::new(config);
+    HttpServer::new(async move |_| {
+        let api = AppState::new(Rc::new(Api {
+            config: config.clone(),
+            base: base.clone(),
+            client: http_client(config.download_concurrency),
+            jobs: Counter::new(2),
+        }));
+        App::<ApiState>::new()
+            .route(
+                "/api/v1/wrapper/status",
+                web::get().to_with_state(wrapper_status),
+            )
+            .route("/api/v1/downloads", web::post().to_with_state(create))
+            .build_with(api)
+    })
+    .workers(1)
+    .bind(listen, SharedCfg::new("amdl"))?
+    .run()
+    .await?;
+    Ok(())
 }
 
 #[ntex::main(signals = true)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(cli.config.as_deref())?;
+    let client = http_client(config.download_concurrency);
     match cli.command {
-        Command::Wrapper {
-            command: WrapperCommand::Install { archive },
-        } => {
-            let launcher =
-                wrapper_install::install(archive.as_deref(), config.download_concurrency).await?;
-            println!("{}", launcher.display());
-        }
-        Command::Wrapper {
-            command: WrapperCommand::Login { username },
-        } => {
-            wrapper::login(&config, &username).await?;
-        }
-        Command::Wrapper {
-            command: WrapperCommand::Run { codec, no_repl },
-        } => {
-            if no_repl {
-                wrapper::run(&config).await?;
-            } else {
-                wrapper_repl(&config, codec).await?;
+        Command::Wrapper(command) => match command {
+            WrapperCommand::Install { archive } => {
+                let launcher = wrapper_install::install(
+                    archive.as_deref(),
+                    config.download_concurrency,
+                    &client,
+                )
+                .await?;
+                println!("{}", launcher.display());
             }
-        }
-        Command::Wrapper {
-            command: WrapperCommand::Status,
-        } => {
-            if let Some(status) = wrapper::status(&config).await? {
-                println!("{}", sonic_rs::to_string(&status)?);
-            } else {
-                println!(
-                    "No wrapper service is listening at the configured address. For a local wrapper, run `amdl wrapper run`."
-                );
+            WrapperCommand::Login { username } => {
+                wrapper::login(&config, &client, &username).await?
             }
-        }
+            WrapperCommand::Run { codec, no_repl } => {
+                let base = wrapper::url(&config)?;
+                if no_repl {
+                    wrapper::run(&config, &base, &client).await?;
+                } else {
+                    wrapper_repl(&config, &client, &base, codec).await?;
+                }
+            }
+            WrapperCommand::Status => {
+                if let Some(status) = wrapper::status(&wrapper::url(&config)?, &client).await? {
+                    println!("{}", sonic_rs::to_string(&status)?);
+                } else {
+                    println!(
+                        "No wrapper service is listening at the configured address. For a local wrapper, run `amdl wrapper run`."
+                    );
+                }
+            }
+        },
         Command::Download { url, codec } => {
             let source = download::source(&url)?;
-            let _runtime = wrapper::Managed::start(&config).await?;
-            let worker = Arbiter::with_name("amdl-media".into());
-            let result = download_and_print(&config, &worker, source, codec).await;
-            worker.stop();
+            let base = wrapper::url(&config);
+            let runtime = wrapper::Managed::start(&config, &base, &client).await?;
+            let result = download_and_print(&config, &client, &base?, source, codec).await;
+            runtime.close().await;
             result?;
         }
         Command::Serve { listen } => {
-            let _runtime = wrapper::Managed::start(&config).await?;
-            let worker = Arbiter::with_name("amdl-media".into());
-            let api = Api {
-                config,
-                worker: worker.clone(),
-            };
-            let server = HttpServer::new(async move |_| {
-                App::<Api>::new()
-                    .route(
-                        "/api/v1/wrapper/status",
-                        web::get().to_with_state(wrapper_status),
-                    )
-                    .route("/api/v1/downloads", web::post().to_with_state(create))
-                    .build_with(api.clone())
-            })
-            .workers(1)
-            .bind(listen, SharedCfg::new("amdl"));
-            let result = match server {
-                Ok(server) => server.run().await,
-                Err(error) => Err(error),
-            };
-            worker.stop();
+            let base = Arc::new(wrapper::url(&config));
+            let runtime = wrapper::Managed::start(&config, &base, &client).await?;
+            let result = serve(config, base, listen).await;
+            runtime.close().await;
             result?;
         }
     }
