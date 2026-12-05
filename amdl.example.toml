@@ -1,6 +1,8 @@
 wrapper = "http://127.0.0.1:12340"
 download_concurrency = 16
 downloads_dir = "Music"
+prefer_dolby = false
+codec = "alac"
 ffmpeg = "ffmpeg"
 to_flac = false
 flac_compression_level = 8

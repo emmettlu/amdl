@@ -1,9 +1,14 @@
-use crate::{config::Config, fairplay, fairplay_mp4, flac, wrapper};
+use crate::{
+    config::{Codec, Config},
+    fairplay, fairplay_mp4, flac, wrapper,
+};
 use anyhow::{Context, Result, anyhow, ensure};
-use clap::ValueEnum;
 use futures_util::{StreamExt, future::try_join, stream};
 use indexmap::IndexSet;
-use m3u8_rs::{ByteRange, MediaPlaylist, parse_master_playlist_res, parse_media_playlist_res};
+use m3u8_rs::{
+    AlternativeMediaType, ByteRange, MasterPlaylist, MediaPlaylist, parse_master_playlist_res,
+    parse_media_playlist_res,
+};
 use ntex::{
     client::{Client, ClientResponse},
     http::header,
@@ -32,20 +37,11 @@ const MAX_MERGED_RANGE: u64 = 4 << 20;
 
 static FLAC_ENCODER: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Copy, Default, Deserialize, ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum Codec {
-    #[default]
-    Alac,
-    Aac,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Download {
     pub url: Box<str>,
-    #[serde(default)]
-    pub codec: Codec,
+    pub codec: Option<Codec>,
 }
 
 pub struct Source {
@@ -410,10 +406,9 @@ pub async fn run(
     client: &Client,
     base: &Url,
     source: Source,
-    codec: Codec,
+    codec: Option<Codec>,
 ) -> Result<Output> {
-    let encode = (matches!(codec, Codec::Alac) && config.to_flac)
-        .then_some((config.ffmpeg.as_path(), config.flac_compression_level));
+    let codec = codec.unwrap_or(config.codec);
     let Source {
         storefront,
         id,
@@ -423,68 +418,46 @@ pub async fn run(
         SourceKind::Song(album) => {
             let (folder, title) = song_names(client, storefront, &id, album).await;
             let folder = config.downloads_dir.join(folder);
-            let path = output_path(&folder, &title, codec, encode.is_some());
-            ensure!(
-                !path.try_exists()?,
-                "output already exists: {}",
-                path.display()
-            );
             create_output_dir(folder.clone()).await?;
-            let staged = fetch_track(config, client, base, &id, codec, &folder).await?;
-            finish_track(client, base, &id, staged, &path, encode).await?;
+            let staged =
+                fetch_track(config, client, base, (&id, &title), codec, &folder, false).await?;
+            let path = finish_track(config, client, base, &id, staged).await?;
             Ok(Output::Song { path })
         }
         SourceKind::Album => {
             let Album { folder, tracks } = album(client, storefront, &id).await?;
             let folder = config.downloads_dir.join(folder);
-            let paths: Vec<_> = tracks
-                .iter()
-                .map(|(_, title)| output_path(&folder, title, codec, encode.is_some()))
-                .collect();
-            let pending = |(index, path): (usize, &PathBuf)| match path.metadata() {
-                Ok(meta) if meta.is_file() => None,
-                Ok(_) => Some(Err(anyhow!("output already exists: {}", path.display()))),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Ok(index)),
-                Err(error) => Some(Err(error.into())),
-            };
-            let mut jobs = paths.iter().enumerate().filter_map(pending);
+            let mut paths = Vec::with_capacity(tracks.len());
             let context = |index: usize| {
                 format!(
                     "album {id}, track {}/{} ({})",
                     index + 1,
-                    paths.len(),
+                    tracks.len(),
                     tracks[index].0
                 )
             };
-            let fetch = async |job: Result<usize>| {
-                let index = job?;
-                let staged = fetch_track(config, client, base, &tracks[index].0, codec, &folder)
+            let fetch = async |(index, (id, title)): (usize, &(Box<str>, String))| {
+                let staged = fetch_track(config, client, base, (id, title), codec, &folder, true)
                     .await
                     .with_context(|| context(index))?;
                 Ok::<_, anyhow::Error>((index, staged))
             };
-            let finish = async |(index, staged): (usize, StagedTrack)| {
-                finish_track(
-                    client,
-                    base,
-                    &tracks[index].0,
-                    staged,
-                    &paths[index],
-                    encode,
-                )
-                .await
-                .with_context(|| context(index))
+            let finish = async |(index, staged): (usize, PreparedTrack)| {
+                finish_track(config, client, base, &tracks[index].0, staged)
+                    .await
+                    .with_context(|| context(index))
             };
+            let mut jobs = tracks.iter().enumerate();
             if let Some(first) = jobs.next() {
-                let first = first?;
                 create_output_dir(folder.clone()).await?;
-                let mut staged = fetch(Ok(first)).await?;
+                let mut staged = fetch(first).await?;
                 for next in jobs {
-                    let (_, fetched) =
+                    let (path, fetched) =
                         try_join(finish(staged), async { Ok(fetch(next).await) }).await?;
+                    paths.push(path);
                     staged = fetched?;
                 }
-                finish(staged).await?;
+                paths.push(finish(staged).await?);
             }
             Ok(Output::Album { paths })
         }
@@ -496,13 +469,79 @@ async fn create_output_dir(folder: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn output_path(folder: &Path, name: &str, codec: Codec, flac: bool) -> PathBuf {
-    let suffix = match (codec, flac) {
-        (Codec::Alac, true) => ".flac",
-        (Codec::Alac, false) => "-alac.m4a",
-        (Codec::Aac, _) => "-aac.m4a",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioFormat {
+    Alac,
+    Aac,
+    Eac3,
+    Ac3,
+}
+
+impl From<Codec> for AudioFormat {
+    fn from(codec: Codec) -> Self {
+        match codec {
+            Codec::Alac => Self::Alac,
+            Codec::Aac => Self::Aac,
+        }
+    }
+}
+
+fn output_path(folder: &Path, name: &str, format: AudioFormat, to_flac: bool) -> PathBuf {
+    let suffix = match format {
+        AudioFormat::Alac if to_flac => ".flac",
+        AudioFormat::Alac => "-alac.m4a",
+        AudioFormat::Aac => "-aac.m4a",
+        AudioFormat::Eac3 => "-eac3.m4a",
+        AudioFormat::Ac3 => "-ac3.m4a",
     };
     folder.join(format!("{name}{suffix}"))
+}
+
+fn select_variant(
+    master: &MasterPlaylist,
+    codec: Codec,
+    prefer_dolby: bool,
+) -> Result<(&str, AudioFormat)> {
+    let ordinary = AudioFormat::from(codec);
+    master
+        .variants
+        .iter()
+        .filter(|variant| !variant.is_i_frame)
+        .filter_map(|variant| {
+            let (priority, format) = variant
+                .codecs
+                .as_ref()?
+                .split(',')
+                .filter_map(|codec| match codec.trim() {
+                    "ec-3" | "ec+3" if prefer_dolby => Some((2, AudioFormat::Eac3)),
+                    "ac-3" if prefer_dolby => Some((1, AudioFormat::Ac3)),
+                    "alac" if ordinary == AudioFormat::Alac => Some((0, ordinary)),
+                    "mp4a.40.2" if ordinary == AudioFormat::Aac => Some((0, ordinary)),
+                    _ => None,
+                })
+                .max_by_key(|(priority, _)| *priority)?;
+            let rendition = master
+                .alternatives
+                .iter()
+                .filter(|item| {
+                    item.media_type == AlternativeMediaType::Audio
+                        && variant.audio.as_ref() == Some(&item.group_id)
+                })
+                .filter_map(|item| {
+                    let joc = format == AudioFormat::Eac3
+                        && item
+                            .channels
+                            .as_deref()
+                            .is_some_and(|channels| channels.ends_with("/JOC"));
+                    Some(((joc, item.default), item.uri.as_deref()?))
+                })
+                .max_by_key(|(key, _)| *key);
+            let ((joc, _), uri) = rendition.unwrap_or(((false, false), &variant.uri));
+            (!uri.is_empty()).then_some(((priority, joc, variant.bandwidth), uri, format))
+        })
+        .max_by_key(|(key, _, _)| *key)
+        .map(|(_, uri, format)| (uri, format))
+        .context("requested codec unavailable")
 }
 
 async fn playlist(client: &Client, url: &Url) -> Result<Bytes> {
@@ -805,38 +844,53 @@ fn fairplay_keys(body: &[u8]) -> Result<Vec<&str>> {
 struct StagedTrack {
     file: NamedTempFile,
     key_uris: Vec<Box<str>>,
+    to_flac: bool,
+}
+
+type PreparedTrack = (PathBuf, Option<StagedTrack>);
+
+async fn track_media(
+    client: &Client,
+    base: &Url,
+    id: &str,
+    codec: Codec,
+    prefer_dolby: bool,
+) -> Result<(Url, AudioFormat)> {
+    let master_url = media_url(wrapper::manifest(base, client, id).await?)?;
+    let master = parse_master_playlist_res(&playlist(client, &master_url).await?)
+        .map_err(|_| anyhow!("invalid master playlist"))?;
+    let (uri, format) = select_variant(&master, codec, prefer_dolby)?;
+    Ok((media_url(master_url.join(uri)?)?, format))
 }
 
 async fn fetch_track(
     config: &Config,
     client: &Client,
     base: &Url,
-    id: &str,
+    (id, title): (&str, &str),
     codec: Codec,
     folder: &Path,
-) -> Result<StagedTrack> {
-    let master_url = media_url(wrapper::manifest(base, client, id).await?)?;
-    let media = {
-        let master = parse_master_playlist_res(&playlist(client, &master_url).await?)
-            .map_err(|_| anyhow!("invalid master playlist"))?;
-        let codec = match codec {
-            Codec::Alac => "alac",
-            Codec::Aac => "mp4a.40.2",
-        };
-        let variant = master
-            .variants
-            .iter()
-            .filter(|variant| {
-                variant
-                    .codecs
-                    .as_deref()
-                    .unwrap_or_default()
-                    .split(',')
-                    .any(|value| value.trim() == codec)
-            })
-            .max_by_key(|variant| variant.bandwidth)
-            .context("requested codec unavailable")?;
-        media_url(master_url.join(&variant.uri)?)?
+    reuse_existing: bool,
+) -> Result<PreparedTrack> {
+    let selected = if config.prefer_dolby {
+        Some(track_media(client, base, id, codec, true).await?)
+    } else {
+        None
+    };
+    let format = selected
+        .as_ref()
+        .map_or(AudioFormat::from(codec), |(_, format)| *format);
+    let to_flac = config.to_flac && format == AudioFormat::Alac;
+    let path = output_path(folder, title, format, to_flac);
+    match path.metadata() {
+        Ok(meta) if reuse_existing && meta.is_file() => return Ok((path, None)),
+        Ok(_) => anyhow::bail!("output already exists: {}", path.display()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        Err(_) => {}
+    }
+    let media = match selected {
+        Some((media, _)) => media,
+        None => track_media(client, base, id, codec, false).await?.0,
     };
     let (list, key_uris) = {
         let body = playlist(client, &media).await?;
@@ -852,17 +906,31 @@ async fn fetch_track(
     let folder = folder.to_owned();
     let file = spawn_blocking(move || NamedTempFile::new_in(folder)).await??;
     let file = download_media(client, &media, &list, file, config.download_concurrency).await?;
-    Ok(StagedTrack { file, key_uris })
+    Ok((
+        path,
+        Some(StagedTrack {
+            file,
+            key_uris,
+            to_flac,
+        }),
+    ))
 }
 
 async fn finish_track(
+    config: &Config,
     client: &Client,
     base: &Url,
     id: &str,
-    StagedTrack { mut file, key_uris }: StagedTrack,
-    dest: &Path,
-    encode: Option<(&Path, u8)>,
-) -> Result<()> {
+    (dest, staged): PreparedTrack,
+) -> Result<PathBuf> {
+    let Some(StagedTrack {
+        mut file,
+        key_uris,
+        to_flac,
+    }) = staged
+    else {
+        return Ok(dest);
+    };
     let decryption = if key_uris.is_empty() {
         None
     } else {
@@ -890,8 +958,7 @@ async fn finish_track(
         })
         .await??;
     }
-    let dest = dest.to_owned();
-    let encode = encode.map(|(ffmpeg, level)| (ffmpeg.to_owned(), level));
+    let encode = to_flac.then(|| (config.ffmpeg.clone(), config.flac_compression_level));
     spawn_blocking(move || {
         if let Some((ffmpeg, level)) = encode {
             let _encoder = FLAC_ENCODER
@@ -904,8 +971,8 @@ async fn finish_track(
             file = flac::encode(&ffmpeg, level, file.path(), parent)?;
         }
         file.as_file().sync_all()?;
-        file.persist_noclobber(dest)?;
-        Ok(())
+        file.persist_noclobber(&dest)?;
+        Ok(dest)
     })
     .await?
 }
@@ -913,6 +980,46 @@ async fn finish_track(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dolby_preference_uses_atmos_then_ac3_then_the_configured_codec() {
+        let playlist = br#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="atmos",NAME="Atmos",URI="atmos.m3u8",CHANNELS="16/JOC"
+#EXT-X-STREAM-INF:BANDWIDTH=500,CODECS="ec-3",AUDIO="atmos"
+fallback.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=700,CODECS="ec-3"
+eac3.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800,CODECS="ac-3"
+ac3.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS="alac"
+alac.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=200,CODECS="mp4a.40.2"
+aac.m3u8
+"#;
+        let mut master = parse_master_playlist_res(playlist).unwrap();
+        assert_eq!(
+            select_variant(&master, Codec::Alac, true).unwrap(),
+            ("atmos.m3u8", AudioFormat::Eac3)
+        );
+        assert_eq!(
+            select_variant(&master, Codec::Alac, false).unwrap(),
+            ("alac.m3u8", AudioFormat::Alac)
+        );
+        master.variants.drain(..2);
+        assert_eq!(
+            select_variant(&master, Codec::Aac, true).unwrap(),
+            ("ac3.m3u8", AudioFormat::Ac3)
+        );
+        master.variants.remove(0);
+        assert_eq!(
+            select_variant(&master, Codec::Aac, true).unwrap(),
+            ("aac.m3u8", AudioFormat::Aac)
+        );
+        assert_eq!(
+            output_path(Path::new("album"), "intro", AudioFormat::Eac3, true),
+            Path::new("album").join("intro-eac3.m4a")
+        );
+    }
 
     #[ntex::test]
     async fn downloads_hls_parts_concurrently_in_playlist_order() -> Result<()> {
@@ -1067,7 +1174,7 @@ end.mp4
             output_path(
                 Path::new(&album.folder),
                 &album.tracks[0].1,
-                Codec::Alac,
+                AudioFormat::Alac,
                 true
             ),
             Path::new("陈立-XXX").join("intro.flac")

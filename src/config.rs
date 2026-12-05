@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use clap::ValueEnum;
 use serde::Deserialize;
 use std::{
     env, fs,
@@ -8,10 +9,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Default, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    #[default]
+    Alac,
+    Aac,
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub download_concurrency: NonZeroUsize,
+    pub prefer_dolby: bool,
+    pub codec: Codec,
     pub to_flac: bool,
     pub flac_compression_level: u8,
     pub wrapper: Box<str>,
@@ -25,6 +36,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             download_concurrency: NonZeroUsize::new(16).unwrap(),
+            prefer_dolby: false,
+            codec: Codec::default(),
             to_flac: false,
             flac_compression_level: 5,
             wrapper: "http://127.0.0.1:12340".into(),
@@ -88,6 +101,17 @@ impl Config {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn config_accepts_dolby_preference_and_a_fallback_codec() {
+        let example: Config = toml::from_str(include_str!("../amdl.example.toml")).unwrap();
+        assert!(!example.prefer_dolby);
+        assert!(matches!(example.codec, Codec::Alac));
+        let config: Config = toml::from_str("prefer_dolby = true\ncodec = \"aac\"").unwrap();
+        assert!(config.prefer_dolby);
+        assert!(matches!(config.codec, Codec::Aac));
+        assert!(toml::from_str::<Config>("codec = \"ec-3\"").is_err());
+    }
 
     #[test]
     fn download_concurrency_defaults_and_requires_a_positive_value() {

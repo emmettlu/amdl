@@ -225,7 +225,7 @@ impl Plan {
             let scheme: [u8; 4] = Reader::at(file, schm.body() + 4..schm.end).bytes()?;
             ensure!(&scheme == b"cbcs", "unsupported MP4 protection scheme");
             ensure!(
-                matches!(&codec, b"alac" | b"mp4a"),
+                matches!(&codec, b"alac" | b"mp4a" | b"ec-3" | b"ac-3"),
                 "unsupported protected audio codec"
             );
             self.edits.push((entry.start + 4, codec));
@@ -454,7 +454,14 @@ mod tests {
 
     #[test]
     fn reads_fixed_and_variable_runs_and_preserves_the_gap() -> Result<()> {
-        let protection = [atom(b"frma", b"alac"), atom(b"schm", b"\0\0\0\0cbcs")].concat();
+        for codec in [b"alac", b"ec-3", b"ac-3"] {
+            check_sample_runs(codec)?;
+        }
+        Ok(())
+    }
+
+    fn check_sample_runs(codec: &[u8; 4]) -> Result<()> {
+        let protection = [atom(b"frma", codec), atom(b"schm", b"\0\0\0\0cbcs")].concat();
         let entry = [[0; 28].as_slice(), &atom(b"sinf", &protection)].concat();
         let stsd = atom(b"stsd", &[numbers(&[0, 1]), atom(b"enca", &entry)].concat());
         let mut track = stsd;
@@ -506,7 +513,7 @@ mod tests {
         file.rewind()?;
         let mut result = Vec::new();
         file.read_to_end(&mut result)?;
-        assert!(result.windows(4).any(|kind| kind == b"alac"));
+        assert!(result.windows(4).any(|kind| kind == codec));
         assert!(result.ends_with(media));
         Ok(())
     }

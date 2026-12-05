@@ -8,8 +8,8 @@ mod wrapper_install;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use config::Config;
-use download::{Codec, Download};
+use config::{Codec, Config};
+use download::Download;
 use ntex::{
     SharedCfg,
     client::{Client, ClientConfig},
@@ -57,8 +57,12 @@ enum Command {
     #[command(about = "Download a song or an album through the configured Apple Music wrapper.")]
     Download {
         url: Box<str>,
-        #[arg(long, value_enum, default_value_t)]
-        codec: Codec,
+        #[arg(
+            long,
+            value_enum,
+            help = "Override the configured fallback audio codec."
+        )]
+        codec: Option<Codec>,
     },
     #[command(about = "Serve the download API.")]
     Serve {
@@ -81,10 +85,9 @@ enum WrapperCommand {
         #[arg(
             long,
             value_enum,
-            default_value_t,
-            help = "Audio format for links entered in this session."
+            help = "Override the configured fallback audio codec in this session."
         )]
-        codec: Codec,
+        codec: Option<Codec>,
         #[arg(
             long,
             help = "Run the wrapper service in the foreground without reading links."
@@ -156,7 +159,7 @@ async fn download_and_print(
     client: &Client,
     base: &Url,
     source: download::Source,
-    codec: Codec,
+    codec: Option<Codec>,
 ) -> Result<()> {
     let output = download::run(config, client, base, source, codec).await?;
     let paths = match &output {
@@ -173,7 +176,7 @@ async fn read_links(
     config: &Config,
     client: &Client,
     base: &Url,
-    codec: Codec,
+    codec: Option<Codec>,
     mut log: &File,
 ) -> Result<()> {
     let show_prompt = io::stdin().is_terminal();
@@ -204,7 +207,7 @@ async fn read_links(
             }
         }
         let input = std::str::from_utf8(&line).context("stdin is not valid UTF-8")?;
-        if input.is_empty() || input.trim() == "exit" {
+        if input.trim() == "exit" {
             return Ok(());
         }
         for url in input.split_whitespace() {
@@ -231,7 +234,12 @@ async fn shutdown_signal() -> Result<()> {
     }
 }
 
-async fn wrapper_repl(config: &Config, client: &Client, codec: Codec, log: &File) -> Result<()> {
+async fn wrapper_repl(
+    config: &Config,
+    client: &Client,
+    codec: Option<Codec>,
+    log: &File,
+) -> Result<()> {
     let base = wrapper::url(config)?;
     let mut runtime = match select(
         shutdown_signal(),
