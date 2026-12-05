@@ -219,11 +219,10 @@ impl<'a> Netease<'a> {
                 .get("data")
                 .and_then(|data| data.get(0))
                 .context("cloud upload match missing")?;
-            match number(matched.get("upload")) {
-                Some(1) => return Ok(200),
-                Some(0) => {}
-                _ => bail!("matched track cannot be imported into NetEase Cloud Music"),
-            }
+            ensure!(
+                matches!(number(matched.get("upload")), Some(0 | 1)),
+                "matched track cannot be imported into NetEase Cloud Music"
+            );
             let song_id = field(matched, "songId")?;
             let songs = sonic_rs::to_string(&json!([{
                 "songId": song_id, "bitrate": BITRATE, "song": track.title, "artist": track.artist,
@@ -650,7 +649,11 @@ mod tests {
                         let attempts = requests.lock().unwrap().iter().filter(|seen| *seen == path).count();
                         json!({"code": if attempts <= 3 { 400 } else { 200 }})
                     }
-                    "/eapi/cloud/upload/check/v2" => json!({"code": 200, "data": [{"songId": 16, "upload": 0}]}),
+                    "/eapi/cloud/upload/check/v2" => {
+                        let songs: Value = sonic_rs::from_str(data["songs"].as_str().unwrap()).unwrap();
+                        let uploaded = songs[0]["md5"].as_str() == Some(&hex::encode(Md5::digest(b"uploaded")));
+                        json!({"code": 200, "data": [{"songId": 16, "upload": u8::from(uploaded)}]})
+                    }
                     "/eapi/cloud/user/song/import" => {
                         let songs: Value = sonic_rs::from_str(data["songs"].as_str().unwrap()).unwrap();
                         assert_eq!(songs[0]["songId"].as_i64(), Some(16));
@@ -677,7 +680,7 @@ mod tests {
         };
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("曲目.flac");
-        for audio in [b"audio".as_slice(), b"matched".as_slice()] {
+        for audio in [b"audio".as_slice(), b"matched", b"uploaded"] {
             fs::write(&path, audio)?;
             api.upload(&mut session, Track::open(&path)?).await?;
         }
@@ -691,11 +694,14 @@ mod tests {
             "/eapi/cloud/pub/v2",
         ]
         .repeat(4);
-        expected.extend([
-            "/eapi/cloud/upload/check",
-            "/eapi/cloud/upload/check/v2",
-            "/eapi/cloud/user/song/import",
-        ]);
+        expected.extend(
+            [
+                "/eapi/cloud/upload/check",
+                "/eapi/cloud/upload/check/v2",
+                "/eapi/cloud/user/song/import",
+            ]
+            .repeat(2),
+        );
         assert_eq!(*seen.lock().unwrap(), expected);
         Ok(())
     }
