@@ -18,18 +18,20 @@ use ntex::{
         signals::{Signal, signal},
         spawn_blocking,
     },
+    time::sleep,
     util::{Counter, Either, select},
     web::{self, App, AppState, HttpResponse, HttpServer},
 };
 use serde::Serialize;
 use std::{
     fmt::Display,
-    io::{self, IsTerminal},
+    io::{self, BufRead, IsTerminal},
     net::SocketAddr,
     num::NonZeroUsize,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 use url::Url;
 
@@ -170,21 +172,34 @@ async fn read_links(config: &Config, client: &Client, base: &Url, codec: Codec) 
     if show_prompt {
         eprintln!("Enter Apple Music links separated by spaces. Type exit to quit.");
     }
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         if show_prompt {
             eprint!("amdl> ");
         }
-        line = spawn_blocking(move || {
-            line.clear();
-            io::stdin().read_line(&mut line)?;
-            Ok::<_, io::Error>(line)
-        })
-        .await??;
-        if line.is_empty() || line.trim() == "exit" {
+        line.clear();
+        loop {
+            let (buffer, result) = spawn_blocking(move || {
+                let result = io::stdin().lock().read_until(b'\n', &mut line);
+                (line, result)
+            })
+            .await?;
+            line = buffer;
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                result => {
+                    result.context("cannot read stdin")?;
+                    break;
+                }
+            }
+        }
+        let input = std::str::from_utf8(&line).context("stdin is not valid UTF-8")?;
+        if input.is_empty() || input.trim() == "exit" {
             return Ok(());
         }
-        for url in line.split_whitespace() {
+        for url in input.split_whitespace() {
             let result = match download::source(url) {
                 Ok(source) => download_and_print(config, client, base, source, codec).await,
                 Err(error) => Err(error),
