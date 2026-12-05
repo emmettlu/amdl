@@ -185,7 +185,7 @@ impl<'a> Netease<'a> {
     async fn upload(&self, session: &mut Session, track: Track) -> Result<()> {
         let mut code = self.upload_once(session, &track).await?;
         if code == 400 {
-            sleep(Duration::from_secs(1)).await;
+            sleep(Duration::from_secs(2)).await;
             code = self.upload_once(session, &track).await?;
         }
         ensure!(code == 200, "NetEase cloud/pub/v2 returned code {code}");
