@@ -228,12 +228,19 @@ impl<'a> Netease<'a> {
                 "songId": song_id, "bitrate": BITRATE, "song": track.title, "artist": track.artist,
                 "album": track.album, "fileName": format!("{}.{}", track.title, track.ext)
             }]))?;
-            self.call(
-                session,
-                "cloud/user/song/import",
-                json!({"uploadType": 0, "songs": songs}),
-            )
-            .await?;
+            let imported = self
+                .call(
+                    session,
+                    "cloud/user/song/import",
+                    json!({"uploadType": 0, "songs": songs}),
+                )
+                .await?;
+            ensure!(
+                imported["data"]["successIds"]
+                    .get(0)
+                    .is_some_and(|id| !id.is_null()),
+                "NetEase cloud/user/song/import did not confirm the track"
+            );
             return Ok(200);
         }
 
@@ -657,7 +664,12 @@ mod tests {
                     "/eapi/cloud/user/song/import" => {
                         let songs: Value = sonic_rs::from_str(data["songs"].as_str().unwrap()).unwrap();
                         assert_eq!(songs[0]["songId"].as_i64(), Some(16));
-                        json!({"code": 200})
+                        let attempts = requests.lock().unwrap().iter().filter(|seen| *seen == path).count();
+                        if attempts <= 2 {
+                            json!({"code": 200, "data": {"successIds": [16], "failed": []}})
+                        } else {
+                            json!({"code": 200, "data": {"successIds": [], "failed": [{"songId": 16}]}})
+                        }
                     }
                     _ => return HttpResponse::NotFound().build(),
                 };
@@ -684,6 +696,14 @@ mod tests {
             fs::write(&path, audio)?;
             api.upload(&mut session, Track::open(&path)?).await?;
         }
+        let error = api
+            .upload(&mut session, Track::open(&path)?)
+            .await
+            .expect_err("import must confirm the track");
+        assert_eq!(
+            error.to_string(),
+            "NetEase cloud/user/song/import did not confirm the track"
+        );
         let upload_path = format!("/{BUCKET}/folder%2Fobject");
         let mut expected = [
             "/eapi/cloud/upload/check",
@@ -700,7 +720,7 @@ mod tests {
                 "/eapi/cloud/upload/check/v2",
                 "/eapi/cloud/user/song/import",
             ]
-            .repeat(2),
+            .repeat(3),
         );
         assert_eq!(*seen.lock().unwrap(), expected);
         Ok(())
