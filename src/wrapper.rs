@@ -13,7 +13,8 @@ use ntex::{
 use serde::{Deserialize, Serialize};
 use sonic_rs::LazyValue;
 use std::{
-    io,
+    fs::File,
+    io::{self, Write},
     net::{Ipv4Addr, SocketAddrV4},
     num::NonZeroU16,
     path::Path,
@@ -204,6 +205,8 @@ async fn run_command(
     );
     let flag = if qemu { "--host-port" } else { "--port" };
     command.args(["--host", "127.0.0.1", flag, &port.to_string()]);
+    let log = Config::open_log()?;
+    command.stdout(log.try_clone()?).stderr(log);
     Ok(command)
 }
 
@@ -247,15 +250,19 @@ impl Managed {
         }
         let base = base.as_ref().map_err(|error| anyhow!("{error:#}"))?;
         let port = local_port(base)?;
-        let mut command = run_command(config, client, port, false).await?;
-        command.stdout(Stdio::null());
+        let command = run_command(config, client, port, false).await?;
         Self::launch(base, client, command, port).await
     }
 
-    pub async fn interactive(config: &Config, base: &Url, client: &Client) -> Result<Self> {
+    pub async fn interactive(
+        config: &Config,
+        base: &Url,
+        client: &Client,
+        mut log: &File,
+    ) -> Result<Self> {
         let port = local_port(base)?;
         if status(base, client).await?.is_some() {
-            eprintln!("Using the running wrapper.");
+            writeln!(log, "Using the running wrapper.")?;
             return Ok(Self(None));
         }
         let command = run_command(config, client, port, true).await?;

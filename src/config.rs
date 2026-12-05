@@ -1,6 +1,9 @@
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::{
-    env, fs, io,
+    env, fs,
+    fs::{File, OpenOptions},
+    io,
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
@@ -34,14 +37,32 @@ impl Default for Config {
 }
 
 impl Config {
+    fn directory() -> Option<PathBuf> {
+        env::home_dir().map(|home| home.join(".config").join("amdl"))
+    }
+
+    pub fn open_log() -> Result<File> {
+        let directory = Self::directory().unwrap_or_else(|| PathBuf::from("."));
+        let path = directory.join("amdl.log");
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        fs::create_dir_all(directory)
+            .and_then(|()| options.create(true).append(true).open(&path))
+            .with_context(|| format!("cannot open log {}", path.display()))
+    }
+
     pub fn load(path: Option<&Path>) -> io::Result<Self> {
         if let Some(path) = path {
             return Self::read(path);
         }
-        let Some(home) = env::home_dir() else {
+        let Some(directory) = Self::directory() else {
             return Ok(Self::default());
         };
-        match Self::read(&home.join(".config/amdl/config.toml")) {
+        match Self::read(&directory.join("config.toml")) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             result => result,
         }

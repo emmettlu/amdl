@@ -1,3 +1,4 @@
+use crate::config::Config;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{StreamExt, stream};
 use ntex::{
@@ -131,11 +132,15 @@ async fn download(
         package.platform
     ))?;
     let total_mib = package.size as f64 / MIB;
-    eprintln!(
-        "Downloading wrapper-lite-qemu for {}/{} ({total_mib:.1} MiB)...",
-        env::consts::OS,
-        env::consts::ARCH,
-    );
+    let mut log = Config::open_log()?;
+    log.write_all(
+        format!(
+            "Downloading wrapper-lite-qemu for {}/{} ({total_mib:.1} MiB)...\n",
+            env::consts::OS,
+            env::consts::ARCH,
+        )
+        .as_bytes(),
+    )?;
     let response = client
         .get(url.as_str())
         .timeout(DOWNLOAD_IDLE)
@@ -160,6 +165,7 @@ async fn download(
         package.size,
         path,
         NonZeroUsize::new(parts).context("wrapper archive is empty")?,
+        &log,
     )
     .await
 }
@@ -184,6 +190,7 @@ async fn download_parts(
     size: u64,
     path: &Path,
     concurrency: NonZeroUsize,
+    log: &File,
 ) -> Result<()> {
     ensure!(size > 0, "wrapper archive is empty");
     File::create(path)?.set_len(size)?;
@@ -206,6 +213,7 @@ async fn download_parts(
                     start..end,
                     BufWriter::with_capacity(64 << 10, file),
                     progress,
+                    log,
                 )
                 .await
             }
@@ -224,6 +232,7 @@ async fn download_range(
     range: Range<u64>,
     mut file: impl Write,
     progress: &Cell<(u64, Instant)>,
+    mut log: &File,
 ) -> Result<()> {
     let mut url = Cow::Borrowed(url);
     let start = range.start;
@@ -279,11 +288,14 @@ async fn download_range(
             let (total, mut last_report) = progress.get();
             let total = total + count;
             if last_report.elapsed() >= Duration::from_secs(5) {
-                eprintln!(
-                    "Wrapper download: {:.1}/{:.1} MiB",
-                    total as f64 / MIB,
-                    size as f64 / MIB,
-                );
+                log.write_all(
+                    format!(
+                        "Wrapper download: {:.1}/{:.1} MiB\n",
+                        total as f64 / MIB,
+                        size as f64 / MIB,
+                    )
+                    .as_bytes(),
+                )?;
                 last_report = Instant::now();
             }
             progress.set((total, last_report));
@@ -410,6 +422,7 @@ mod tests {
                 7,
                 &path,
                 NonZeroUsize::new(3).unwrap(),
+                &tempfile::tempfile()?,
             ),
         )
         .await

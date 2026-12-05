@@ -25,10 +25,12 @@ use ntex::{
 use serde::Serialize;
 use std::{
     fmt::Display,
-    io::{self, BufRead, IsTerminal},
+    fs::File,
+    io::{self, BufRead, IsTerminal, Write},
     net::SocketAddr,
     num::NonZeroUsize,
     path::PathBuf,
+    process::ExitCode,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -167,7 +169,13 @@ async fn download_and_print(
     Ok(())
 }
 
-async fn read_links(config: &Config, client: &Client, base: &Url, codec: Codec) -> Result<()> {
+async fn read_links(
+    config: &Config,
+    client: &Client,
+    base: &Url,
+    codec: Codec,
+    mut log: &File,
+) -> Result<()> {
     let show_prompt = io::stdin().is_terminal();
     if show_prompt {
         eprintln!("Enter Apple Music links separated by spaces. Type exit to quit.");
@@ -205,7 +213,7 @@ async fn read_links(config: &Config, client: &Client, base: &Url, codec: Codec) 
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
-                eprintln!("{url}: {error:#}");
+                log.write_all(format!("{url}: {error:#}\n").as_bytes())?;
             }
         }
     }
@@ -223,10 +231,11 @@ async fn shutdown_signal() -> Result<()> {
     }
 }
 
-async fn wrapper_repl(config: &Config, client: &Client, base: &Url, codec: Codec) -> Result<()> {
+async fn wrapper_repl(config: &Config, client: &Client, codec: Codec, log: &File) -> Result<()> {
+    let base = wrapper::url(config)?;
     let mut runtime = match select(
         shutdown_signal(),
-        wrapper::Managed::interactive(config, base, client),
+        wrapper::Managed::interactive(config, &base, client, log),
     )
     .await
     {
@@ -235,7 +244,7 @@ async fn wrapper_repl(config: &Config, client: &Client, base: &Url, codec: Codec
     };
     let repl = select(
         runtime.wait_for_exit(),
-        read_links(config, client, base, codec),
+        read_links(config, client, &base, codec, log),
     );
     let result = select(shutdown_signal(), async { repl.await.into_inner() })
         .await
@@ -269,7 +278,7 @@ async fn serve(config: Config, base: Arc<Result<Url>>, listen: SocketAddr) -> Re
 }
 
 #[ntex::main(signals = true)]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     let config = Config::load(cli.config.as_deref())?;
     let client = http_client(config.download_concurrency);
@@ -288,11 +297,14 @@ async fn main() -> Result<()> {
                 wrapper::login(&config, &client, &username).await?
             }
             WrapperCommand::Run { codec, no_repl } => {
-                let base = wrapper::url(&config)?;
                 if no_repl {
-                    wrapper::run(&config, &base, &client).await?;
+                    wrapper::run(&config, &wrapper::url(&config)?, &client).await?;
                 } else {
-                    wrapper_repl(&config, &client, &base, codec).await?;
+                    let mut log = Config::open_log()?;
+                    if let Err(error) = wrapper_repl(&config, &client, codec, &log).await {
+                        log.write_all(format!("{error:#}\n").as_bytes())?;
+                        return Ok(ExitCode::FAILURE);
+                    }
                 }
             }
             WrapperCommand::Status => {
@@ -321,5 +333,5 @@ async fn main() -> Result<()> {
             result?;
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
