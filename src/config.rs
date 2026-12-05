@@ -6,7 +6,7 @@ use std::{
     fs::{File, OpenOptions},
     io,
     num::NonZeroUsize,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Clone, Copy, Default, Deserialize, ValueEnum)]
@@ -85,13 +85,27 @@ impl Config {
         let contents = fs::read_to_string(path).map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", path.display()))
         })?;
-        let config: Self = toml::from_str(&contents)
+        let mut config: Self = toml::from_str(&contents)
             .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
         if config.flac_compression_level > 8 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{}: flac_compression_level must be 0..=8", path.display()),
             ));
+        }
+        if let Ok(suffix) = config.downloads_dir.strip_prefix("~") {
+            if matches!(
+                suffix.components().next(),
+                Some(Component::Prefix(_) | Component::RootDir)
+            ) {
+                return Err(io::Error::other(
+                    "downloads_dir must use a relative path after ~",
+                ));
+            }
+            let home = env::home_dir().ok_or_else(|| {
+                io::Error::other("cannot expand ~ in downloads_dir without a home directory")
+            })?;
+            config.downloads_dir = home.join(suffix);
         }
         Ok(config)
     }
@@ -101,6 +115,22 @@ impl Config {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn downloads_dir_expands_a_leading_home_component() -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let home = env::home_dir().unwrap();
+        for (input, expected) in [
+            ("~/Music/Downloads", home.join("Music").join("Downloads")),
+            ("~", home),
+            ("~other/Music", PathBuf::from("~other/Music")),
+            ("Music", PathBuf::from("Music")),
+        ] {
+            fs::write(file.path(), format!("downloads_dir = {input:?}"))?;
+            assert_eq!(Config::load(Some(file.path()))?.downloads_dir, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn config_accepts_dolby_preference_and_a_fallback_codec() {
