@@ -1,4 +1,6 @@
-use crate::{config::Config, fairplay, wrapper_install};
+pub mod install;
+
+use crate::{config::Config, fairplay};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use command_group::{CommandGroup, GroupChild};
 use ntex::client::{
@@ -7,7 +9,10 @@ use ntex::client::{
 };
 use ntex::{
     http::StatusCode,
-    rt::spawn_blocking,
+    rt::{
+        signals::{Signal, signal},
+        spawn_blocking,
+    },
     time::{sleep, timeout},
 };
 use serde::{Deserialize, Serialize};
@@ -124,7 +129,7 @@ pub async fn status(base: &Url, client: &Client) -> Result<Option<Status>> {
     }
 }
 
-pub async fn manifest(base: &Url, client: &Client, id: &str) -> Result<Url> {
+pub(crate) async fn manifest(base: &Url, client: &Client, id: &str) -> Result<Url> {
     let mut url = endpoint(base, "m3u8");
     url.query_pairs_mut().append_pair("adamId", id);
     let reply = get(client, &url, |body, code| {
@@ -135,7 +140,7 @@ pub async fn manifest(base: &Url, client: &Client, id: &str) -> Result<Url> {
     Ok(url.join(&reply.m3u8)?)
 }
 
-pub async fn key(base: &Url, client: &Client, id: &str, uri: &str) -> Result<fairplay::Key> {
+pub(crate) async fn key(base: &Url, client: &Client, id: &str, uri: &str) -> Result<fairplay::Key> {
     let mut url = endpoint(base, "key");
     let id = if uri == fairplay::PREFETCH_URI {
         "0"
@@ -156,7 +161,7 @@ pub async fn key(base: &Url, client: &Client, id: &str, uri: &str) -> Result<fai
 async fn runtime(config: &Config, client: &Client) -> Result<Command> {
     let path = match &config.wrapper_runtime {
         Some(path) => path.clone(),
-        None => wrapper_install::install(None, config.download_concurrency, client).await?,
+        None => install::run(None, config.download_concurrency, client).await?,
     };
     let path = path
         .canonicalize()
@@ -239,6 +244,18 @@ fn local_port(url: &Url) -> Result<NonZeroU16> {
     url.port_or_known_default()
         .and_then(NonZeroU16::new)
         .context("invalid wrapper port")
+}
+
+pub async fn shutdown_signal() -> Result<()> {
+    loop {
+        let signals = signal().await.context("signal handler stopped")?;
+        if signals
+            .iter()
+            .any(|sig| matches!(sig, Signal::Int | Signal::Term))
+        {
+            return Ok(());
+        }
+    }
 }
 
 pub struct Managed(Option<GroupChild>);

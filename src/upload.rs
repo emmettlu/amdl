@@ -1,5 +1,5 @@
 use crate::{config::Config, netease};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::future::join;
 use ntex::{client::Client, rt::spawn_blocking};
 use std::{
@@ -7,14 +7,30 @@ use std::{
     io::{self, BufRead, Write},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-pub const WORKER_ARG: &str = "--upload-worker";
+const WORKER_ARG: &str = "--upload-worker";
 
+static CLI: AtomicBool = AtomicBool::new(false);
 static WORKER: Mutex<Option<Child>> = Mutex::new(None);
 
-pub async fn enqueue(path: &Path) {
+pub fn handle_cli() -> Result<bool> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == WORKER_ARG)
+    {
+        run()?;
+        return Ok(true);
+    }
+    CLI.store(true, Ordering::Relaxed);
+    Ok(false)
+}
+
+pub(crate) async fn enqueue(path: &Path) {
     let owned = path.to_owned();
     let result = spawn_blocking(move || send(&owned))
         .await
@@ -32,6 +48,10 @@ pub async fn enqueue(path: &Path) {
 }
 
 fn send(path: &Path) -> Result<()> {
+    ensure!(
+        CLI.load(Ordering::Relaxed),
+        "background upload requires the amdl upload worker"
+    );
     let path = std::path::absolute(path)?;
     let mut line = sonic_rs::to_vec(path.as_os_str())?;
     line.push(b'\n');
@@ -72,7 +92,7 @@ fn send(path: &Path) -> Result<()> {
 }
 
 #[ntex::main(thread_pool = 2)]
-pub async fn run() -> Result<()> {
+async fn run() -> Result<()> {
     let (sender, receiver) = async_channel::unbounded::<OsString>();
     let read = spawn_blocking(move || {
         for line in io::stdin().lock().split(b'\n') {

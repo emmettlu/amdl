@@ -74,7 +74,7 @@ fn launcher_in(root: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-pub async fn install(
+pub async fn run(
     archive: Option<&Path>,
     concurrency: NonZeroUsize,
     client: &Client,
@@ -109,7 +109,7 @@ pub async fn install(
         None => {
             let path = staging.path().join("package.zip");
             select(async {
-                crate::shutdown_signal().await?;
+                super::shutdown_signal().await?;
                 bail!("wrapper download interrupted")
             }, download(client, &package, &path, concurrency)).await.into_inner().context(
                 "wrapper download failed; use `amdl wrapper install --archive <zip>` to install a local copy"

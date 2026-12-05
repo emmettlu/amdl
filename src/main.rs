@@ -1,25 +1,15 @@
-mod config;
-mod download;
-mod fairplay;
-mod fairplay_mp4;
-mod flac;
-mod netease;
-mod upload;
-mod wrapper;
-mod wrapper_install;
-
+use amdl::{
+    config::{Codec, Config},
+    download::{self, Download},
+    netease, upload, wrapper,
+};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use config::{Codec, Config};
-use download::Download;
 use ntex::{
     SharedCfg,
     client::{Client, ClientConfig},
     http::StatusCode,
-    rt::{
-        signals::{Signal, signal},
-        spawn_blocking,
-    },
+    rt::spawn_blocking,
     time::sleep,
     util::{Counter, Either, select},
     web::{self, App, AppState, HttpResponse, HttpServer},
@@ -232,18 +222,6 @@ async fn read_links(
     }
 }
 
-async fn shutdown_signal() -> Result<()> {
-    loop {
-        let signals = signal().await.context("signal handler stopped")?;
-        if signals
-            .iter()
-            .any(|sig| matches!(sig, Signal::Int | Signal::Term))
-        {
-            return Ok(());
-        }
-    }
-}
-
 async fn wrapper_repl(
     config: &Config,
     client: &Client,
@@ -252,7 +230,7 @@ async fn wrapper_repl(
 ) -> Result<()> {
     let base = wrapper::url(config)?;
     let mut runtime = match select(
-        shutdown_signal(),
+        wrapper::shutdown_signal(),
         wrapper::Managed::interactive(config, &base, client, log),
     )
     .await
@@ -264,9 +242,11 @@ async fn wrapper_repl(
         runtime.wait_for_exit(),
         read_links(config, client, &base, codec, log),
     );
-    let result = select(shutdown_signal(), async { repl.await.into_inner() })
-        .await
-        .into_inner();
+    let result = select(wrapper::shutdown_signal(), async {
+        repl.await.into_inner()
+    })
+    .await
+    .into_inner();
     runtime.close().await;
     result
 }
@@ -296,11 +276,7 @@ async fn serve(config: Config, base: Arc<Result<Url>>, listen: SocketAddr) -> Re
 }
 
 fn main() -> Result<ExitCode> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == upload::WORKER_ARG)
-    {
-        upload::run()?;
+    if upload::handle_cli()? {
         return Ok(ExitCode::SUCCESS);
     }
     run()
@@ -315,12 +291,9 @@ async fn run() -> Result<ExitCode> {
         Command::Netease(NeteaseCommand::Login) => netease::login(&client).await?,
         Command::Wrapper(command) => match command {
             WrapperCommand::Install { archive } => {
-                let launcher = wrapper_install::install(
-                    archive.as_deref(),
-                    config.download_concurrency,
-                    &client,
-                )
-                .await?;
+                let launcher =
+                    wrapper::install::run(archive.as_deref(), config.download_concurrency, &client)
+                        .await?;
                 println!("{}", launcher.display());
             }
             WrapperCommand::Login { username } => {
