@@ -1,11 +1,11 @@
-wrapper = "http://127.0.0.1:12340"
+wrapper = "http://127.0.0.1:8080"
 download_concurrency = 16
 downloads_dir = "~/Music"
 upload_to_netease = false
 netease_retry_delay_secs = 2
 netease_max_retries = 5
 prefer_dolby = false
-codec = "alac"
+codec = "alac"  # aac | alac
 ffmpeg = "ffmpeg"
 to_flac = false
 flac_compression_level = 8
