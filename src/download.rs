@@ -997,17 +997,21 @@ async fn finish_track(
         })
         .await??;
     }
-    let encode = to_flac.then(|| (config.ffmpeg.clone(), config.flac_compression_level));
+    let ffmpeg = config.ffmpeg.clone();
+    let level = config.flac_compression_level;
+    let remove_tags = config.remove_all_tags;
     spawn_blocking(move || {
-        if let Some((ffmpeg, level)) = encode {
+        let parent = dest
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if to_flac {
             let _encoder = FLAC_ENCODER
                 .lock()
                 .map_err(|_| anyhow!("FLAC encoder failed"))?;
-            let parent = dest
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            file = flac::encode(&ffmpeg, level, file.path(), parent)?;
+            file = flac::encode(&ffmpeg, level, remove_tags, file.path(), parent)?;
+        } else if remove_tags {
+            file = flac::strip_tags(&ffmpeg, file.path(), parent)?;
         }
         file.as_file().sync_all()?;
         file.persist_noclobber(&dest)?;

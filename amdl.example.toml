@@ -9,3 +9,4 @@ prefer_quality = true
 ffmpeg = "ffmpeg"
 to_flac = true
 flac_compression_level = 8
+remove_all_tags = false

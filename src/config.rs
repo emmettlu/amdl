@@ -16,6 +16,7 @@ pub struct Config {
     pub prefer_quality: bool,
     pub to_flac: bool,
     pub flac_compression_level: u8,
+    pub remove_all_tags: bool,
     pub wrapper: Box<str>,
     pub wrapper_runtime: Option<PathBuf>,
     pub wrapper_data_dir: PathBuf,
@@ -34,6 +35,7 @@ impl Default for Config {
             prefer_quality: true,
             to_flac: false,
             flac_compression_level: 5,
+            remove_all_tags: false,
             wrapper: "http://127.0.0.1:12340".into(),
             wrapper_runtime: None,
             wrapper_data_dir: "/data".into(),
@@ -226,5 +228,14 @@ mod tests {
             assert_eq!(Config::load(Some(file.path())).is_ok(), valid);
         }
         assert!(!Config::default().to_flac);
+    }
+
+    #[test]
+    fn remove_all_tags_defaults_off_and_accepts_overrides() {
+        let example: Config = toml::from_str(include_str!("../amdl.example.toml")).unwrap();
+        assert!(!example.remove_all_tags);
+        assert!(!Config::default().remove_all_tags);
+        let config: Config = toml::from_str("remove_all_tags = true").unwrap();
+        assert!(config.remove_all_tags);
     }
 }
