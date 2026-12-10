@@ -579,11 +579,25 @@ async fn playlist(client: &Client, url: &Url) -> Result<Bytes> {
         "playlist HTTP {}",
         response.status()
     );
-    response
+    let body = response
         .body()
         .limit(8 << 20)
         .await
-        .map_err(|e| anyhow!("{e}"))
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(terminate_last_line(body))
+}
+
+/// m3u8-rs mis-parses a playlist whose last line lacks a newline: Apple's
+/// master playlists end with a bare comment, which then replaces the last
+/// variant's URI.
+fn terminate_last_line(body: Bytes) -> Bytes {
+    if body.is_empty() || body.ends_with(b"\n") {
+        return body;
+    }
+    let mut terminated = BytesMut::with_capacity(body.len() + 1);
+    terminated.extend_from_slice(&body);
+    terminated.extend_from_slice(b"\n");
+    terminated.freeze()
 }
 
 fn media_url(url: Url) -> Result<Url> {
@@ -1005,6 +1019,24 @@ async fn finish_track(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_variant_keeps_its_uri_without_a_trailing_newline() {
+        let playlist = Bytes::from_static(
+            br#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=200,CODECS="mp4a.40.2"
+aac.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS="alac"
+alac.m3u8
+
+#P557110454 A1678942946 audio songEnhanced"#,
+        );
+        let master = parse_master_playlist_res(&terminate_last_line(playlist)).unwrap();
+        assert_eq!(
+            select_variant(&master, true, false).unwrap(),
+            ("alac.m3u8", AudioFormat::Alac)
+        );
+    }
 
     #[test]
     fn dolby_preference_takes_priority_over_ordinary_quality() {
