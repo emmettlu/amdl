@@ -1,2 +1,5 @@
 /target
 /.wrapper
+
+# lock files
+*.lock
